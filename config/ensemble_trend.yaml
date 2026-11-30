@@ -6,14 +6,26 @@ enabled: true
 symbols:
   - BTC/USDT
   - ETH/USDT
+  - BNB/USDT
+  - XRP/USDT
   - SOL/USDT
-  - HYPE/USDT
+  - ADA/USDT
+  - DOGE/USDT
+  - AVAX/USDT
+  - LINK/USDT
+  - DOT/USDT
+  - LTC/USDT
+  - UNI/USDT
+  - ATOM/USDT
+  - NEAR/USDT
 
 timeframe: 1d
 
 parameters:
-  # Moderate paper book. Shorts are half a long, which kept the 2020-2025 drop at 24.1%.
-  target_vol: 0.25
+  # 14 liquid coins. A 25% vol target blew the drop past 30%.
+  # 6% is the highest tried long-only target that stayed under 30% (27.73%).
+  # Shorts made that drop 34%, so they are off on this wider book.
+  target_vol: 0.06
   vol_lookback: 90
   rebalance_band: 0.20
   fee_rate: 0.001
@@ -24,9 +36,9 @@ parameters:
   # Longs while Bitcoin is above its 200-day average.
   # Shorts while Bitcoin is below it, at half the long size.
   regime_filter: true
-  shorts: true
+  shorts: false
   short_scale: 0.5
   funding_filter: false
 
 risk:
-  max_positions: 4
+  max_positions: 14

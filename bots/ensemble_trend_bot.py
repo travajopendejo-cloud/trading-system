@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from backtest.data import ensure_cache, frame_from_rows
+from backtest.data import WIDER_STARTS, ensure_cache, frame_from_rows
 from backtest.ensemble import MAX_GROSS_LEVERAGE, EnsembleParams, simulate_portfolio
 from core.daily_schedule import dates_to_catch_up, slice_frames
 from core.portfolio_guard import PortfolioGuard
@@ -232,12 +232,11 @@ class EnsembleTrendBot:
             store.save_blob("portfolio_guard", self.guard.export_state())
 
     def _rebalance(self) -> None:
-        symbols = {
-            "BTCUSDT": "2017-08-17",
-            "ETHUSDT": "2017-08-17",
-            "SOLUSDT": "2020-08-11",
-            "HYPEUSDT": "2024-01-01",
-        }
+        symbols = {}
+        for item in self.config.symbols:
+            base = str(item).split("/")[0]
+            spot = f"{base}USDT"
+            symbols[spot] = WIDER_STARTS.get(spot, "2017-08-17")
         data = ensure_cache(symbols)
         coins = {symbol: frame_from_rows(rows) for symbol, rows in data.items() if rows}
         self.catch_up(coins)

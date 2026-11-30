@@ -20,6 +20,22 @@ STARTS = {
     "HYPEUSDT": "2024-01-01",
 }
 
+# Extra liquid coins for the live trend bot. Not part of the saved 4-coin research file.
+WIDER_STARTS = {
+    **STARTS,
+    "BNBUSDT": "2017-08-17",
+    "XRPUSDT": "2017-08-17",
+    "ADAUSDT": "2017-08-17",
+    "DOGEUSDT": "2019-07-05",
+    "AVAXUSDT": "2020-09-22",
+    "LINKUSDT": "2019-01-16",
+    "DOTUSDT": "2020-08-18",
+    "LTCUSDT": "2017-08-17",
+    "UNIUSDT": "2020-09-17",
+    "ATOMUSDT": "2019-04-29",
+    "NEARUSDT": "2020-10-14",
+}
+
 
 def _ms(day: str) -> int:
     moment = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
