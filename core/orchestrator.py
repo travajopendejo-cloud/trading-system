@@ -189,6 +189,7 @@ class Orchestrator:
             get_metrics=self.metrics.generate,
             get_performance=self.get_performance,
             get_trades=self.get_trade_log,
+            get_copy_test=self.get_copy_test,
             touch_heartbeat=self.touch_heartbeat,
         )
         self.dashboard.start()
@@ -394,6 +395,17 @@ class Orchestrator:
 
     def get_trade_log(self) -> dict:
         return {"trades": self.trade_log(limit=None)}
+
+    def get_copy_test(self) -> dict:
+        service = getattr(self, "meme_sniper", None)
+        book = getattr(service, "copy_book", None) if service is not None else None
+        if book is None:
+            return {"summary": [], "trades": [], "feed": {"mode": "starting", "connected": False}}
+        feed = None
+        runner = getattr(service, "copy_runner", None)
+        if runner is not None:
+            feed = runner.feed.status()
+        return book.public_state(feed)
 
     def _backfill_trade_log(self) -> None:
         """An open position with no fill row gets one open event so the log is not blank."""
@@ -645,6 +657,7 @@ class Orchestrator:
             "helius": False,
             "rejections": [],
             "scanner": {"enabled": False, "candidates": [], "rejections": []},
+            "copy_test": {"enabled": True, "live_copy": False, "wallets": [], "feed": {"mode": "starting", "connected": False}},
             "copying": [],
         }
         try:
