@@ -334,7 +334,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <td>${p.bot}</td>
             <td>${p.symbol}</td>
             <td style="color:${p.side === 'long' ? 'var(--green)' : 'var(--red)'}">${p.side}</td>
-            <td>${Number(p.amount).toFixed(5)}</td>
+            <td>${Number(p.amount).toFixed(5)}${p.notional ? ' ($' + Number(p.notional).toFixed(0) + ')' : ''}</td>
             <td>${fmtPx(p.entry_price)}</td>
           </tr>`).join('');
 

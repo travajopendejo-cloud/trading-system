@@ -20,6 +20,8 @@ from bots.breakout_bot import BreakoutBot
 from bots.ensemble_trend_bot import EnsembleTrendBot
 from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
+from core.live_prices import latest_price
+from core.positions import coin_position, entry_from_orders, unrealized_pnl
 from core.performance import calendar_pnl, summarize
 from core.portfolio_guard import PortfolioGuard
 from core.state_store import StateStore
@@ -241,16 +243,32 @@ class Orchestrator:
                     "amount": pos.amount,
                     "entry_price": pos.entry_price,
                 })
+        unrealized = 0.0
         for name, bot in self.bots.items():
+            bot_equity = float(getattr(bot, "allocated_equity", 0) or getattr(bot, "equity", 0) or 0)
+            marks = getattr(bot, "last_prices", {}) or {}
             for symbol, weight in (getattr(bot, "weights", {}) or {}).items():
-                if abs(weight) <= 1e-9:
+                if abs(weight) <= 1e-9 or bot_equity <= 0:
                     continue
+                fallback = marks.get(symbol)
+                mark = latest_price(symbol, fallback)
+                if not mark or mark <= 0:
+                    continue
+                entry = (getattr(bot, "entry_prices", {}) or {}).get(symbol)
+                if not entry:
+                    entry = entry_from_orders(getattr(bot, "paper_orders", []) or [], symbol)
+                basis = entry or mark
+                sized = coin_position(weight, bot_equity, basis)
+                unrealized += unrealized_pnl(sized["amount"], basis, mark)
                 positions.append({
                     "bot": name,
                     "symbol": symbol,
                     "side": "long" if weight > 0 else "short",
-                    "amount": round(abs(weight), 4),
-                    "entry_price": (getattr(bot, "last_prices", {}) or {}).get(symbol),
+                    "amount": round(abs(sized["amount"]), 8),
+                    "notional": round(sized["notional"], 2),
+                    "weight": round(weight, 4),
+                    "entry_price": basis,
+                    "mark_price": mark,
                 })
 
         # Closed trades history
@@ -279,10 +297,20 @@ class Orchestrator:
         closed_trades.sort(key=lambda row: row.get("closed_at") or "", reverse=True)
         closed_trades = closed_trades[:15]
 
-        self._sync_guard()
-        equity = self.risk.equity if self.risk else self.initial_equity
-        daily_pnl = self.risk.daily_pnl if self.risk else 0.0
-        drawdown = self.risk.current_drawdown_pct if self.risk else 0.0
+        closed = 0.0
+        if self.risk is not None:
+            closed = sum(float(trade.pnl) for trade in self.risk.closed_trades)
+        sniper_pnl = 0.0
+        if service is not None:
+            sniper_risk = getattr(getattr(service, "sniper", None), "risk", None)
+            if sniper_risk is not None:
+                sniper_pnl = float(sniper_risk.capital) - float(sniper_risk.initial_capital)
+        marked_equity = self.initial_equity + closed + sniper_pnl + unrealized
+        self._sync_guard(marked_equity)
+        equity = marked_equity
+        daily_pnl = self._daily_pnl(marked_equity)
+        drop = self.guard.portfolio_drawdown()
+        drawdown = 0.0 if drop is None else round(max(0.0, -float(drop)), 4)
 
         return {
             "mode": self._reported_mode(),
@@ -310,10 +338,29 @@ class Orchestrator:
             return "paper"
         return raw
 
-    def _sync_guard(self) -> None:
-        equity = self.risk.equity if self.risk else self.initial_equity
-        realized = float(equity) - float(self.initial_equity)
-        self.guard.note_account(equity, realized)
+    def _sync_guard(self, marked_equity: float | None = None) -> None:
+        equity = self.initial_equity if marked_equity is None else float(marked_equity)
+        if equity <= 0:
+            return
+        if self.guard.peak <= 0:
+            self.guard.peak = max(float(self.initial_equity), equity)
+        change = equity - float(self.initial_equity)
+        self.guard.note_account(equity, change)
+        if self.risk is not None:
+            self.risk.equity = equity
+            self.risk.peak_equity = max(float(self.risk.peak_equity), float(self.initial_equity), equity)
+            self.risk.daily_pnl = self._daily_pnl(equity)
+
+    def _daily_pnl(self, marked_equity: float) -> float:
+        from datetime import datetime, timezone
+
+        today = datetime.now(timezone.utc).date().isoformat()
+        if getattr(self, "_pnl_day", None) != today:
+            previous = getattr(self, "_last_marked", None)
+            self._pnl_day = today
+            self._pnl_open = float(self.initial_equity) if previous is None else float(previous)
+        self._last_marked = float(marked_equity)
+        return float(marked_equity) - float(self._pnl_open)
 
     def _sniper_settings(self) -> tuple[bool, float]:
         from meme_sniper.core.settings import meme_sniper_enabled
@@ -519,6 +566,8 @@ class Orchestrator:
         service.store = self.store
         saved_sniper = self.store.load_blob("meme_sniper")
         service.restore_state(saved_sniper if isinstance(saved_sniper, dict) else None)
+        service.use_allocated_capital()
+        service._persist()
         self.meme_sniper = service
         logger.info(
             "meme_sniper_allocation",

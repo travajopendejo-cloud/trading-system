@@ -65,6 +65,18 @@ class MemeSniperService:
         self._attempts: dict[str, int] = {}
         self.store = None
 
+    def use_allocated_capital(self) -> None:
+        """An empty book uses the configured slice, not a stale saved bankroll."""
+        target = float((self.config.get("capital") or {}).get("initial") or 0)
+        if target <= 0:
+            return
+        risk = self.sniper.risk
+        if risk.positions or risk.closed_trades:
+            return
+        risk.initial_capital = target
+        risk.capital = target
+        risk.daily_pnl = 0.0
+
     def restore_state(self, data: dict | None) -> None:
         if not data:
             return
