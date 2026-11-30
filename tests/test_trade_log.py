@@ -7,12 +7,14 @@ import time
 import urllib.error
 import urllib.request
 
+import pytest
+
 from bots.ensemble_trend_bot import EnsembleTrendBot
 from core.config import load_global_config
 from core.dashboard import DASHBOARD_HTML, DashboardServer
 from core.orchestrator import Orchestrator
 from core.state_store import StateStore
-from core.trade_log import describe_event, events_for_weight_change
+from core.trade_log import describe_event, events_for_weight_change, net_logged_amount, reconcile_size_event
 from meme_sniper.core.service import MemeSniperService
 from meme_sniper.core.settings import load_sniper_config
 
@@ -232,6 +234,74 @@ def test_daily_decision_logs_the_open_once(tmp_path):
     assert bot.run_daily_decision({"BTCUSDT": frame}, day) == []
     assert len(store.trade_events()) == len(rows)
     store.close()
+
+
+def test_reconcile_makes_logged_coins_match_the_open_position(monkeypatch):
+    monkeypatch.setattr("core.orchestrator.latest_price", lambda symbol, fallback=None: fallback)
+    bot = EnsembleTrendBot(Config(), allocated_equity=9600, trading_mode="paper")
+    bot.equity = 8000
+    bot.weights = {"BTCUSDT": -0.175}
+    bot.entry_prices = {"BTCUSDT": 100}
+    bot.last_prices = {"BTCUSDT": 100}
+    bot.paper_orders = [{"symbol": "BTCUSDT", "date": "2026-11-19", "side": "sell", "usd": 1400, "price": 100}]
+    old = events_for_weight_change(
+        bot="ensemble_trend",
+        symbol="BTCUSDT",
+        old_weight=0,
+        new_weight=-0.175,
+        equity=8000,
+        price=100,
+        entry_price=None,
+        reason="rebalance",
+        decision_date="2026-11-19",
+    )[0]
+    orchestrator = Orchestrator(load_global_config("config/global.yaml"))
+    orchestrator.store.append_trade_events([old])
+    orchestrator.bots["ensemble_trend"] = bot
+    status = orchestrator.get_status()
+    position = next(row for row in status["positions"] if row["symbol"] == "BTCUSDT")
+    logged = orchestrator.store.trade_events()
+    assert net_logged_amount(logged, "ensemble_trend", "BTCUSDT", "short") == pytest.approx(position["amount"])
+    assert position["amount"] == pytest.approx(0.175 * 9600 / 100)
+    added = [row for row in logged if row["action"] == "increase"]
+    assert len(added) == 1
+    assert added[0]["backfilled"] is True
+    assert added[0]["amount"] == pytest.approx(0.175 * 1600 / 100)
+    shown = next(row for row in status["trade_log"] if row["action"] == "increase")
+    assert "Added to short BTC" in shown["summary"]
+    orchestrator.get_status()
+    assert len([row for row in orchestrator.store.trade_events() if row["action"] == "increase"]) == 1
+    # The reported coin count follows the current allocation, not the stale saved book.
+    assert bot._position_rows()[0]["amount"] == pytest.approx(position["amount"])
+
+
+def test_reconcile_uses_a_later_fill_date_and_does_not_repeat():
+    logged = [
+        {
+            "bot": "ensemble_trend",
+            "symbol": "ETHUSDT",
+            "side": "short",
+            "action": "open",
+            "amount": 10,
+            "recorded_at": "2026-11-19T00:00:00Z",
+        }
+    ]
+    position = {
+        "bot": "ensemble_trend",
+        "symbol": "ETHUSDT",
+        "side": "short",
+        "amount": 12,
+        "entry_price": 100,
+        "resized_at": "2026-11-21",
+    }
+    event = reconcile_size_event(position, logged)
+    assert event is not None
+    assert event["action"] == "increase"
+    assert event["amount"] == 2
+    assert event["backfilled"] is False
+    assert event["recorded_at"] == "2026-11-21T00:00:00Z"
+    logged.append(event)
+    assert reconcile_size_event(position, logged) is None
 
 
 def test_sniper_logs_an_open_and_skips_a_dust_reduce():

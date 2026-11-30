@@ -8,8 +8,8 @@ import logging
 from backtest.data import ensure_cache, frame_from_rows
 from backtest.ensemble import MAX_GROSS_LEVERAGE, EnsembleParams, simulate_portfolio
 from core.daily_schedule import dates_to_catch_up, slice_frames
-from core.positions import blend_entry, coin_position, entry_from_orders
-from core.trade_log import events_for_weight_change, fill_reason
+from core.positions import blend_entry, book_equity, coin_position, entry_from_orders
+from core.trade_log import events_for_weight_change, fill_reason, later_resize_date, reconcile_size_event
 from core.portfolio_guard import PortfolioGuard
 
 logger = logging.getLogger(__name__)
@@ -182,7 +182,7 @@ class EnsembleTrendBot:
                     symbol=symbol,
                     old_weight=old_weight,
                     new_weight=new_weight,
-                    equity=self.equity,
+                    equity=book_equity(self.allocated_equity, self.equity),
                     price=fill,
                     entry_price=previous_entry,
                     reason=fill_reason(old_weight, new_weight, scale, stopped),
@@ -246,9 +246,26 @@ class EnsembleTrendBot:
         store.save_orders(self.name, self.paper_orders)
         self._flush_log()
         store.replace_positions(self.name, self._position_rows())
+        self._reconcile_saved_size()
         store.record_equity(self.name, self.equity)
         if self.guard is not None:
             store.save_blob("portfolio_guard", self.guard.export_state())
+
+    def _reconcile_saved_size(self) -> None:
+        """The allocation can change the coin count without a new order. Log that gap once."""
+        if self.store is None:
+            return
+        logged = self.store.trade_events()
+        extra = []
+        for row in self._position_rows():
+            item = dict(row)
+            item["bot"] = self.name
+            item["resized_at"] = later_resize_date(self.paper_orders, row["symbol"], logged, self.name, row["side"])
+            event = reconcile_size_event(item, logged)
+            if event:
+                extra.append(event)
+                logged.append(event)
+        self.store.append_trade_events(extra)
 
     def _flush_log(self) -> None:
         if self.store is not None and self._log_events:
@@ -269,7 +286,7 @@ class EnsembleTrendBot:
             if abs(weight) <= 1e-9:
                 continue
             price = self.entry_prices.get(symbol) or self.last_prices.get(symbol) or 0
-            sized = coin_position(weight, self.equity, price) if price else {"amount": abs(weight)}
+            sized = coin_position(weight, book_equity(self.allocated_equity, self.equity), price) if price else {"amount": abs(weight)}
             rows.append({
                 "symbol": symbol,
                 "side": "long" if weight > 0 else "short",
