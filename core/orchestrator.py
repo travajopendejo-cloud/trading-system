@@ -22,6 +22,7 @@ from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
 from core.performance import calendar_pnl, summarize
 from core.portfolio_guard import PortfolioGuard
+from core.state_store import StateStore
 
 logger = structlog.get_logger(__name__)
 
@@ -81,10 +82,14 @@ class Orchestrator:
         self.initial_equity = float(global_cfg.trading.get("initial_equity", 10_000))
         self.meme_sniper = None
         self.guard = PortfolioGuard()
+        self.store = StateStore.local()
 
     async def start(self) -> None:
         logger.info("orchestrator_starting")
         self._loop = asyncio.get_running_loop()
+        self.store = self._open_store()
+        saved_guard = self.store.load_blob("portfolio_guard")
+        self.guard.load_state(saved_guard if isinstance(saved_guard, dict) else None)
 
         # Exchange – use mock when mode is "mock" or "demo"
         mode = (self.settings.trading_mode or "paper").lower()
@@ -110,6 +115,9 @@ class Orchestrator:
             max_total_exposure_pct=self.cfg.risk.max_total_exposure_pct,
             max_open_positions=self.cfg.risk.max_open_positions,
         )
+        saved_risk = self.store.load_blob("risk")
+        self.risk.load_state(saved_risk if isinstance(saved_risk, dict) else None)
+        self.store.bind_risk(self.risk)
 
         # Telegram
         self.telegram = TelegramNotifier(
@@ -160,6 +168,8 @@ class Orchestrator:
                 trading_mode=mode,
             )
             self.bots[name] = bot
+            if hasattr(bot, "attach_store"):
+                bot.attach_store(self.store)
             if hasattr(bot, "attach_guard"):
                 bot.attach_guard(self.guard)
             await bot.start()
@@ -175,6 +185,7 @@ class Orchestrator:
             control_bot=self._sync_control_bot,
             get_metrics=self.metrics.generate,
             get_performance=self.get_performance,
+            touch_heartbeat=self.touch_heartbeat,
         )
         self.dashboard.start()
 
@@ -287,6 +298,8 @@ class Orchestrator:
             "allocation": self._allocation_for_status(),
             "risk_guard": self.guard.status(),
             "calendar": self._calendar(),
+            "storage_mode": self.store.mode if self.store.mode != "sqlite" else "database",
+            "last_heartbeat": self.store.last_heartbeat(),
         }
 
     def _sniper_settings(self) -> tuple[bool, float]:
@@ -469,6 +482,9 @@ class Orchestrator:
         _enabled, share = self._sniper_settings()
         config = scale_sniper_config(config, allocated, share)
         service = MemeSniperService(config)
+        service.store = self.store
+        saved_sniper = self.store.load_blob("meme_sniper")
+        service.restore_state(saved_sniper if isinstance(saved_sniper, dict) else None)
         self.meme_sniper = service
         logger.info(
             "meme_sniper_allocation",
@@ -481,6 +497,19 @@ class Orchestrator:
         self.bots["meme_sniper"] = adapter
         await adapter.start()
         logger.info("meme_sniper_started", mode="paper")
+
+    def _open_store(self) -> StateStore:
+        try:
+            store = StateStore.from_env()
+            logger.info("state_store_ready", mode=store.mode)
+            return store
+        except Exception as exc:
+            logger.exception("state_store_failed", error=str(exc))
+            return StateStore.local()
+
+    def touch_heartbeat(self) -> None:
+        """Record that the web process answered. This does not place a trade."""
+        self.store.touch_heartbeat()
 
     def _sync_control_bot(self, bot_name: str, action: str) -> dict[str, Any]:
         """Called from the dashboard HTTP thread – schedule coroutine on the main loop."""

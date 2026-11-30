@@ -16,6 +16,24 @@ class PortfolioGuard:
         self.bot_peak: dict[str, float] = {}
         self.paused_bots: set[str] = set()
 
+    def export_state(self) -> dict:
+        return {
+            "equity": self.equity,
+            "peak": self.peak,
+            "bot_equity": dict(self.bot_equity),
+            "bot_peak": dict(self.bot_peak),
+            "paused_bots": sorted(self.paused_bots),
+        }
+
+    def load_state(self, data: dict | None) -> None:
+        if not data:
+            return
+        self.equity = float(data.get("equity") or 0)
+        self.peak = float(data.get("peak") or self.equity)
+        self.bot_equity = {key: float(value) for key, value in (data.get("bot_equity") or {}).items()}
+        self.bot_peak = {key: float(value) for key, value in (data.get("bot_peak") or {}).items()}
+        self.paused_bots = set(data.get("paused_bots") or [])
+
     def update_portfolio(self, equity: float) -> None:
         self.equity = float(equity)
         self.peak = max(self.peak, self.equity)

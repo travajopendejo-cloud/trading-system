@@ -81,6 +81,101 @@ class SniperRiskManager:
         self.halted = False
         self.halt_reason: str | None = None
 
+    def snapshot(self) -> dict:
+        def stamp(value: datetime) -> str:
+            return value.isoformat()
+
+        return {
+            "capital": self.capital,
+            "daily_pnl": self.daily_pnl,
+            "daily_reset": self.daily_reset.isoformat(),
+            "halted": self.halted,
+            "halt_reason": self.halt_reason,
+            "positions": [
+                {
+                    "key": pos.key,
+                    "symbol": pos.symbol,
+                    "amount": pos.amount,
+                    "entry_price": pos.entry_price,
+                    "entry_time": stamp(pos.entry_time),
+                    "take_profit_1": pos.take_profit_1,
+                    "take_profit_2": pos.take_profit_2,
+                    "take_profit_3": pos.take_profit_3,
+                    "stop_loss": pos.stop_loss,
+                    "token_address": pos.token_address,
+                    "source": pos.source,
+                    "original_amount": pos.original_amount,
+                    "peak_price": pos.peak_price,
+                    "tp1_done": pos.tp1_done,
+                    "tp2_done": pos.tp2_done,
+                    "tp3_done": pos.tp3_done,
+                }
+                for pos in self.positions.values()
+            ],
+            "closed_trades": [
+                {
+                    "symbol": trade.symbol,
+                    "amount": trade.amount,
+                    "entry_price": trade.entry_price,
+                    "exit_price": trade.exit_price,
+                    "pnl": trade.pnl,
+                    "reason": trade.reason,
+                    "opened_at": stamp(trade.opened_at),
+                    "closed_at": stamp(trade.closed_at),
+                    "source": trade.source,
+                    "token_address": trade.token_address,
+                }
+                for trade in self.closed_trades
+            ],
+        }
+
+    def restore(self, data: dict | None) -> None:
+        if not data:
+            return
+        self.capital = float(data.get("capital", self.capital))
+        self.daily_pnl = float(data.get("daily_pnl", 0))
+        reset = data.get("daily_reset")
+        if reset:
+            self.daily_reset = datetime.fromisoformat(str(reset)).date()
+        self.halted = bool(data.get("halted", False))
+        self.halt_reason = data.get("halt_reason")
+        self.positions = {}
+        for raw in data.get("positions") or []:
+            pos = Position(
+                key=raw["key"],
+                symbol=raw["symbol"],
+                amount=float(raw["amount"]),
+                entry_price=float(raw["entry_price"]),
+                entry_time=datetime.fromisoformat(raw["entry_time"]),
+                take_profit_1=raw.get("take_profit_1"),
+                take_profit_2=raw.get("take_profit_2"),
+                take_profit_3=raw.get("take_profit_3"),
+                stop_loss=raw.get("stop_loss"),
+                token_address=raw.get("token_address") or "",
+                source=raw.get("source") or "",
+                original_amount=float(raw.get("original_amount") or raw["amount"]),
+                peak_price=float(raw.get("peak_price") or 0),
+                tp1_done=bool(raw.get("tp1_done")),
+                tp2_done=bool(raw.get("tp2_done")),
+                tp3_done=bool(raw.get("tp3_done")),
+            )
+            self.positions[pos.key] = pos
+        self.closed_trades = [
+            ClosedTrade(
+                symbol=raw["symbol"],
+                amount=float(raw["amount"]),
+                entry_price=float(raw["entry_price"]),
+                exit_price=float(raw["exit_price"]),
+                pnl=float(raw["pnl"]),
+                reason=raw.get("reason") or "",
+                opened_at=datetime.fromisoformat(raw["opened_at"]),
+                closed_at=datetime.fromisoformat(raw["closed_at"]),
+                source=raw.get("source") or "",
+                token_address=raw.get("token_address") or "",
+            )
+            for raw in data.get("closed_trades") or []
+        ]
+
     def roll_day(self, now: datetime | None = None) -> None:
         today = (now or datetime.now(timezone.utc)).date()
         if today == self.daily_reset:
