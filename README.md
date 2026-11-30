@@ -54,7 +54,7 @@ Render's free plan turns the site off after about 15 minutes with no visitors. W
 1. Open [Neon](https://neon.tech) and create a free account. Supabase works too if you already use it. Pick Neon if you are starting from zero.
 2. Create a project. The free plan is enough. You can leave the default database name.
 3. Neon shows a connection string. It starts with `postgresql://`. Click copy. This string is a secret. Do not put it in a GitHub file, a screenshot, or a chat.
-4. Open your site on Render: the service named `trading-system`.
+4. Open the live site [https://trading-system-v2.onrender.com](https://trading-system-v2.onrender.com) in Render. That is the service on the current account. `DATABASE_URL` is already set there.
 5. Go to **Environment**.
 6. Add a variable named `DATABASE_URL`. Paste the connection string as the value. Save.
 7. Render redeploys. After it is up, the dashboard line **Storage** should say `postgres`. If it still says `local`, the string was not saved or the database refused the connection. The site still runs; it just will not remember trades across a restart until the string works.
@@ -65,7 +65,7 @@ If `DATABASE_URL` is not set, the app keeps using memory, the same as before.
 
 ### 2. A ping so Render is less likely to sleep
 
-This repo includes `.github/workflows/keepalive.yml`. Every 10 minutes GitHub tries to open `https://trading-system-bqdg.onrender.com/health`. That page only answers "ok". It does not place a trade.
+This repo includes `.github/workflows/keepalive.yml`. Every 10 minutes GitHub tries to open `https://trading-system-v2.onrender.com/health`. That page only answers "ok". It does not place a trade.
 
 This is best-effort:
 

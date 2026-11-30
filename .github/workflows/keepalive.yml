@@ -13,4 +13,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Ask the site if it is awake
-        run: curl --fail --silent --show-error --max-time 60 https://trading-system-bqdg.onrender.com/health
+        run: curl --fail --silent --show-error --max-time 60 https://trading-system-v2.onrender.com/health
