@@ -17,6 +17,8 @@ from meme_sniper.core.http_client import HttpJson
 from meme_sniper.core.parsers import ObservedBuy
 from meme_sniper.core.safety import SafetyChecker
 from meme_sniper.core.settings import describe_rpc, helius_api_key, solana_rpc_url
+from meme_sniper.core.copy_live import CopyTestRunner
+from meme_sniper.core.copy_test import CopyBook
 from meme_sniper.core.scanner import MemeScanner
 from meme_sniper.core.sniper import MemeSniper, assert_paper_only
 from meme_sniper.core.wallet_copy import TRACKED_WALLETS
@@ -75,6 +77,8 @@ class MemeSniperService:
         self.scanner_candidates: list[dict[str, Any]] = []
         self.scanner_rejections: list[dict[str, str]] = []
         self._scanner_checked_at = 0.0
+        self.copy_book = CopyBook(lambda: self.store)
+        self.copy_runner: CopyTestRunner | None = None
 
     def use_allocated_capital(self) -> None:
         """An empty book uses the configured slice, not a stale saved bankroll."""
@@ -236,6 +240,17 @@ class MemeSniperService:
         if self.copy_enabled:
             await self.wallets.prime()
 
+        copy_task = asyncio.create_task(self._run_copy_test(), name="copy_test")
+        try:
+            await self._trade_loop()
+        finally:
+            copy_task.cancel()
+            try:
+                await copy_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _trade_loop(self) -> None:
         while self.running:
             try:
                 await self.cycle()
@@ -250,6 +265,16 @@ class MemeSniperService:
             except asyncio.CancelledError:
                 self.running = False
                 raise
+
+    async def _run_copy_test(self) -> None:
+        """Own task. A dropped socket or a slow RPC must not stop the sniper."""
+        try:
+            self.copy_runner = CopyTestRunner(self.http, self.copy_book)
+            await self.copy_runner.feed.run()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Paper copy test stopped")
 
     async def cycle(self) -> None:
         self.cycles += 1
@@ -399,6 +424,9 @@ class MemeSniperService:
                 "candidates": list(self.scanner_candidates),
                 "rejections": list(self.scanner_rejections),
             },
+            "copy_test": self.copy_book.status(
+                self.copy_runner.feed.status() if self.copy_runner is not None else {"mode": "starting", "connected": False}
+            ),
             "copying": [
                 wallet.name
                 for wallet in TRACKED_WALLETS

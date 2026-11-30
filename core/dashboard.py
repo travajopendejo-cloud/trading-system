@@ -131,6 +131,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div id="sniper-reject-body" style="color:var(--muted)">No skipped tokens yet.</div>
   </div>
 
+  <div class="card" id="copy-test" style="margin-bottom: 16px;">
+    <h2>Paper copy test</h2>
+    <div id="copy-test-body" style="color:var(--muted)">Loading…</div>
+    <p class="refresh">This is a measurement only. It does not copy with the live wallet switch, and it does not spend the sniper's $200. Each try is $10 from a separate $100 paper bucket. The public Solana RPC is often slow or rate-limited, so a dropped socket falls back to a 3 second poll.</p>
+  </div>
+
   <div class="card" id="year-pnl" style="margin-bottom: 20px; overflow-x: auto;">
     <h2 id="year-pnl-title">This year's closed P&amp;L</h2>
     <div id="year-pnl-body" style="color:var(--muted)">Loading…</div>
@@ -267,6 +273,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         } else {
           const off = (sniper.disabled_wallets || []).join(', ');
           sniperLine.textContent = 'Meme sniper: paper bot is not running' + (off ? ' · off: ' + off : '');
+        }
+        const copyEl = document.getElementById('copy-test-body');
+        if (copyEl) {
+          const copy = (sniper && sniper.copy_test) || {};
+          const wallets = copy.wallets || [];
+          const feed = copy.feed || {};
+          const lines = wallets.map(row => {
+            if (!row.trades) return row.wallet + ': no finished paper copies yet.';
+            const lag = row.median_latency_seconds == null ? 'no delay yet' : Number(row.median_latency_seconds).toFixed(1) + ' seconds median delay';
+            return row.wallet + ': ' + row.trades + ' paper copies, ' + lag
+              + ', won ' + row.wins + ' of ' + row.trades
+              + ', our result $' + Number(row.our_net_pnl_usd).toFixed(2)
+              + ' versus their $' + Number(row.wallet_net_pnl_usd).toFixed(2) + '.';
+          });
+          const link = feed.mode ? ' Feed: ' + feed.mode + (feed.connected ? ', socket up.' : ', socket down.') : '';
+          copyEl.textContent = (lines.join(' ') || 'Paper copy test has not reported yet.') + link;
         }
         const rejectEl = document.getElementById('sniper-reject-body');
         if (rejectEl) {
@@ -456,6 +478,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     get_metrics: Callable[[], bytes] = lambda: b"# no metrics\n"
     get_performance: Callable[[], dict[str, Any]] = lambda: {}
     get_trades: Callable[[], dict[str, Any]] = lambda: {"trades": []}
+    get_copy_test: Callable[[], dict[str, Any]] = lambda: {"summary": [], "trades": []}
     touch_heartbeat: Callable[[], None] | None = None
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -499,6 +522,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 # Read the callback from the class so a plain function is not bound to the handler.
                 getter = getattr(type(self), "get_trades", None)
                 data = getter() if getter is not None else {"trades": []}
+                self._send(json.dumps(data).encode(), "application/json")
+            except Exception as exc:
+                self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
+        elif path == "/api/copy-test":
+            try:
+                getter = getattr(type(self), "get_copy_test", None)
+                data = getter() if getter is not None else {"summary": [], "trades": []}
                 self._send(json.dumps(data).encode(), "application/json")
             except Exception as exc:
                 self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
@@ -556,6 +586,7 @@ class DashboardServer:
         get_metrics: Callable[[], bytes] | None = None,
         get_performance: Callable[[], dict[str, Any]] | None = None,
         get_trades: Callable[[], dict[str, Any]] | None = None,
+        get_copy_test: Callable[[], dict[str, Any]] | None = None,
         touch_heartbeat: Callable[[], None] | None = None,
     ) -> None:
         self.host = host
@@ -565,6 +596,7 @@ class DashboardServer:
         self._get_metrics = get_metrics or (lambda: b"# no metrics\n")
         self._get_performance = get_performance or (lambda: {})
         self._get_trades = get_trades or (lambda: {"trades": []})
+        self._get_copy_test = get_copy_test or (lambda: {"summary": [], "trades": []})
         self._touch_heartbeat = touch_heartbeat
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -576,6 +608,7 @@ class DashboardServer:
         handler.get_metrics = self._get_metrics  # type: ignore
         handler.get_performance = self._get_performance  # type: ignore
         handler.get_trades = self._get_trades  # type: ignore
+        handler.get_copy_test = self._get_copy_test  # type: ignore
         handler.touch_heartbeat = self._touch_heartbeat  # type: ignore
 
         self._server = HTTPServer((self.host, self.port), handler)
