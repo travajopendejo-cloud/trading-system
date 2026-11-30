@@ -6,7 +6,7 @@ import copy
 from typing import Any
 
 DEFAULT_SNIPER_SHARE = 0.20
-MIN_SNIPER_SHARE = 0.10
+MIN_SNIPER_SHARE = 0.02
 MAX_SNIPER_SHARE = 0.30
 
 DISPLAY_NAMES = {
@@ -20,7 +20,7 @@ DISPLAY_NAMES = {
 
 
 def clamp_sniper_share(value: Any) -> float:
-    """Keep the meme sniper between 10% and 30%. 20 and 0.20 both mean 20%."""
+    """Keep the meme sniper between 2% and 30%. 20 and 0.20 both mean 20%."""
     if value is None or value == "":
         number = DEFAULT_SNIPER_SHARE
     else:
@@ -43,7 +43,7 @@ def portfolio_allocations(
 ) -> list[dict[str, Any]]:
     """Dollar slices of the portfolio.
 
-    The meme sniper takes its share first (10% to 30%). The other bots split
+    The meme sniper takes its share first (2% to 30%). The other bots split
     whatever is left, using the same weights they already have in config.
     """
     equity = float(initial_equity)

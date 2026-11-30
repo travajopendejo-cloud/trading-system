@@ -20,7 +20,8 @@ def test_sniper_share_stays_between_10_and_30_percent():
     assert clamp_sniper_share(0.20) == 0.20
     assert clamp_sniper_share(20) == 0.20
     assert clamp_sniper_share("20%") == 0.20
-    assert clamp_sniper_share(0.05) == 0.10
+    assert clamp_sniper_share(0.05) == 0.05
+    assert clamp_sniper_share(0.01) == 0.02
     assert clamp_sniper_share(0.50) == 0.30
     assert clamp_sniper_share("nope") == 0.20
 
@@ -139,10 +140,10 @@ def test_dashboard_reads_real_allocation_and_closed_trades():
     orchestrator.risk = RiskManager(initial_equity=10_000)
     status = orchestrator.get_status()
     by_name = {row["key"]: row for row in status["allocation"]}
-    assert by_name["meme_sniper"]["pct"] == 10.0
-    assert by_name["meme_sniper"]["usd"] == 1000
-    assert by_name["ensemble_trend"]["usd"] == 8000
-    assert by_name["swing"]["usd"] == 1000
+    assert by_name["meme_sniper"]["pct"] == 2.0
+    assert by_name["meme_sniper"]["usd"] == 200
+    assert by_name["ensemble_trend"]["usd"] == 9600
+    assert by_name["swing"]["usd"] == 200
 
     orchestrator.risk.closed_trades.append(
         _trade("ensemble_trend", "BTC/USDT", 25)
