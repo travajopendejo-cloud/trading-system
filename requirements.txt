@@ -21,6 +21,7 @@ seaborn==0.13.2
 
 # Database
 aiosqlite==0.20.0
+psycopg[binary]==3.2.3
 
 # Utilities
 pydantic==2.9.2

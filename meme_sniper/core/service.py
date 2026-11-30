@@ -63,6 +63,32 @@ class MemeSniperService:
         self.last_error: str | None = None
         self.cycles = 0
         self._attempts: dict[str, int] = {}
+        self.store = None
+
+    def restore_state(self, data: dict | None) -> None:
+        if not data:
+            return
+        self.sniper.risk.restore(data.get("risk"))
+        seen = data.get("seen_mints") or []
+        self.discovery.seen.update(str(mint) for mint in seen)
+        signatures = data.get("seen_signatures") or []
+        for signature in signatures:
+            if signature not in self.wallets.seen:
+                self.wallets.seen.add(str(signature))
+                self.wallets.seen_order.append(str(signature))
+
+    def snapshot_state(self) -> dict:
+        return {
+            "risk": self.sniper.risk.snapshot(),
+            "seen_mints": list(self.discovery.seen)[-3000:],
+            "seen_signatures": list(self.wallets.seen_order)[-3000:],
+        }
+
+    def _persist(self) -> None:
+        if self.store is None:
+            return
+        self.store.save_blob("meme_sniper", self.snapshot_state())
+        self.store.record_equity("meme_sniper", self.sniper.risk.capital)
 
     async def run(self) -> None:
         try:
@@ -121,6 +147,7 @@ class MemeSniperService:
                 await self._consider_copy(buy)
 
         await self._refresh_exits()
+        self._persist()
 
     async def _consider_new_token(self, token: TokenInfo) -> None:
         if token.price <= 0 or token.liquidity_usd < self.sniper.filters.min_liquidity_usd:

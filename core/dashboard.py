@@ -116,6 +116,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <p class="subtitle">Swing: Paper forward test – did not pass all backtest criteria</p>
       <p class="subtitle">Shorts: on at half size, only when Bitcoin is under its 200-day average.</p>
       <p class="subtitle" id="sniper-line"></p>
+      <p class="subtitle" id="storage-line">Storage: local · last heartbeat —</p>
     </div>
     <span class="mode-badge" id="mode">—</span>
   </div>
@@ -229,6 +230,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     function render(data) {
       document.getElementById('mode').textContent = (data.mode || '—').toUpperCase();
+      const storageLine = document.getElementById('storage-line');
+      if (storageLine) {
+        const mode = data.storage_mode || 'local';
+        const beat = data.last_heartbeat || 'no ping yet';
+        storageLine.textContent = 'Storage: ' + mode + ' · last heartbeat ' + beat;
+      }
       const sniperLine = document.getElementById('sniper-line');
       const sniper = data.sniper;
       if (sniperLine) {
@@ -413,6 +420,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     control_bot: Callable[[str, str], dict[str, Any]] = lambda b, a: {}
     get_metrics: Callable[[], bytes] = lambda: b"# no metrics\n"
     get_performance: Callable[[], dict[str, Any]] = lambda: {}
+    touch_heartbeat: Callable[[], None] | None = None
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -455,6 +463,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send(STATIC_BG.read_bytes(), "image/webp")
             else:
                 self.send_error(404)
+        elif path == "/health":
+            # Read the callback from the class so it is not treated as a method.
+            heartbeat = getattr(type(self), "touch_heartbeat", None)
+            try:
+                if heartbeat is not None:
+                    heartbeat()
+            except Exception:
+                logger.warning("health_heartbeat_failed")
+            self._send(b'{"ok":true,"paper":true}', "application/json")
         elif path == "/metrics":
             try:
                 body = self.get_metrics()
@@ -488,6 +505,7 @@ class DashboardServer:
         control_bot: Callable[[str, str], dict[str, Any]] | None = None,
         get_metrics: Callable[[], bytes] | None = None,
         get_performance: Callable[[], dict[str, Any]] | None = None,
+        touch_heartbeat: Callable[[], None] | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -495,6 +513,7 @@ class DashboardServer:
         self._control_bot = control_bot or (lambda b, a: {"ok": False})
         self._get_metrics = get_metrics or (lambda: b"# no metrics\n")
         self._get_performance = get_performance or (lambda: {})
+        self._touch_heartbeat = touch_heartbeat
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -504,6 +523,7 @@ class DashboardServer:
         handler.control_bot = self._control_bot  # type: ignore
         handler.get_metrics = self._get_metrics  # type: ignore
         handler.get_performance = self._get_performance  # type: ignore
+        handler.touch_heartbeat = self._touch_heartbeat  # type: ignore
 
         self._server = HTTPServer((self.host, self.port), handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)

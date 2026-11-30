@@ -45,6 +45,38 @@ The system will start all enabled bots in **paper mode**, expose metrics on `htt
 
 ---
 
+## Keep the free site awake, and keep paper trades after a restart
+
+Render's free plan turns the site off after about 15 minutes with no visitors. When it wakes up, anything that lived only in memory is gone. Two free pieces fix that. You do not paste any password into the chat or into this repo.
+
+### 1. A free Postgres database
+
+1. Open [Neon](https://neon.tech) and create a free account. Supabase works too if you already use it. Pick Neon if you are starting from zero.
+2. Create a project. The free plan is enough. You can leave the default database name.
+3. Neon shows a connection string. It starts with `postgresql://`. Click copy. This string is a secret. Do not put it in a GitHub file, a screenshot, or a chat.
+4. Open your site on Render: the service named `trading-system`.
+5. Go to **Environment**.
+6. Add a variable named `DATABASE_URL`. Paste the connection string as the value. Save.
+7. Render redeploys. After it is up, the dashboard line **Storage** should say `postgres`. If it still says `local`, the string was not saved or the database refused the connection. The site still runs; it just will not remember trades across a restart until the string works.
+
+The app creates its own tables the first time it connects. You do not run a migration command.
+
+If `DATABASE_URL` is not set, the app keeps using memory, the same as before.
+
+### 2. A ping so Render is less likely to sleep
+
+This repo includes `.github/workflows/keepalive.yml`. Every 10 minutes GitHub tries to open `https://trading-system-bqdg.onrender.com/health`. That page only answers "ok". It does not place a trade.
+
+This is best-effort:
+
+- GitHub's schedule sometimes runs late. If the gap is longer than about 15 minutes, Render can still sleep.
+- On a **public** repository, this ping does not spend the paid Actions allowance.
+- On a **private** repository, the free plan includes 2,000 Actions minutes a month. A ping every 10 minutes can use roughly one billed minute per run, which is more than 2,000 minutes a month. If GitHub stops the workflow for that reason, the site can sleep again.
+
+After a sleep, the bots load the saved paper state and catch up the daily bars they missed. A day that was already decided is not traded again.
+
+---
+
 ## Docker
 
 ```bash

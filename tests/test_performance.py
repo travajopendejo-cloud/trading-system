@@ -150,6 +150,7 @@ def test_dashboard_reads_real_allocation_and_closed_trades():
     assert "Shorts: on at half size, only when Bitcoin is under its 200-day average." in DASHBOARD_HTML
     assert "Meme sniper skipped trades" in DASHBOARD_HTML
     assert 'id="year-pnl"' in DASHBOARD_HTML
+    assert 'id="storage-line"' in DASHBOARD_HTML
     assert "/performance" in DASHBOARD_HTML
     assert "portfolio_share" in PERFORMANCE_HTML
     assert "Risk mode: Moderate" in PERFORMANCE_HTML

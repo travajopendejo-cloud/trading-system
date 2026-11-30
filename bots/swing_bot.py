@@ -8,6 +8,7 @@ import logging
 from backtest.data import ensure_cache, frame_from_rows
 from backtest.swing import SwingParams, simulate_swing_portfolio
 from bots.ensemble_trend_bot import _btc_above_average
+from core.daily_schedule import dates_to_catch_up, slice_frames
 from core.portfolio_guard import PortfolioGuard
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ class SwingBot:
         self.last_prices: dict[str, float] = {}
         self.paper_orders: list[dict] = []
         self.last_decision_date: str | None = None
+        self.store = None
         self.status_note = FORWARD_TEST_LABEL
         self._task: asyncio.Task | None = None
 
@@ -37,6 +39,18 @@ class SwingBot:
     def from_config(cls, config, exchange, risk_manager, metrics, telegram, allocated_equity, trading_mode="paper"):
         del exchange, risk_manager, metrics, telegram
         return cls(config, allocated_equity, trading_mode)
+
+    def attach_store(self, store) -> None:
+        self.store = store
+        saved = store.load_bot(self.name) if store else None
+        if not saved:
+            return
+        self.last_decision_date = saved.get("last_decision_date")
+        self.weights = dict(saved.get("weights") or {})
+        self.last_prices = dict(saved.get("prices") or {})
+        self.paper_orders = list(saved.get("orders") or [])
+        if saved.get("equity") is not None:
+            self.equity = float(saved["equity"])
 
     def attach_guard(self, guard: PortfolioGuard) -> None:
         self.guard = guard
@@ -120,7 +134,46 @@ class SwingBot:
         else:
             self.status_note = FORWARD_TEST_LABEL + ". No weight change today."
         logger.info("swing_paper_orders %s", orders)
+        self._persist()
         return orders
+
+    def catch_up(self, coins: dict) -> list[dict]:
+        dates = [date for frame in coins.values() for date in (frame.get("date") or [])]
+        orders = []
+        for day in dates_to_catch_up(dates, self.last_decision_date):
+            orders.extend(self.run_daily_decision(slice_frames(coins, day), day))
+        return orders
+
+    def _persist(self) -> None:
+        store = self.store
+        if store is None:
+            return
+        store.save_bot(
+            self.name,
+            {
+                "last_decision_date": self.last_decision_date,
+                "weights": self.weights,
+                "prices": self.last_prices,
+                "orders": self.paper_orders,
+                "equity": self.equity,
+                "status_note": self.status_note,
+            },
+        )
+        store.save_orders(self.name, self.paper_orders)
+        store.replace_positions(
+            self.name,
+            [
+                {
+                    "symbol": symbol,
+                    "side": "long" if weight > 0 else "short",
+                    "amount": abs(weight),
+                    "entry_price": self.last_prices.get(symbol),
+                }
+                for symbol, weight in self.weights.items()
+                if abs(weight) > 1e-9
+            ],
+        )
+        store.record_equity(self.name, self.equity)
 
     def _rebalance(self) -> None:
         symbols = {
@@ -131,8 +184,7 @@ class SwingBot:
         }
         data = ensure_cache(symbols)
         coins = {symbol: frame_from_rows(rows) for symbol, rows in data.items() if rows}
-        latest = max(frame["date"][-1] for frame in coins.values() if frame.get("date"))
-        self.run_daily_decision(coins, latest)
+        self.catch_up(coins)
 
     def _params(self) -> SwingParams:
         raw = self.config.parameters

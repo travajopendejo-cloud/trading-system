@@ -60,6 +60,85 @@ class RiskManager:
         self.halted = False
         self.halt_reason: str | None = None
 
+    def export_state(self) -> dict:
+        def stamp(value: datetime) -> str:
+            return value.isoformat()
+
+        return {
+            "equity": self.equity,
+            "peak_equity": self.peak_equity,
+            "daily_pnl": self.daily_pnl,
+            "daily_reset_date": self.daily_reset_date.isoformat(),
+            "halted": self.halted,
+            "halt_reason": self.halt_reason,
+            "positions": [
+                {
+                    "symbol": pos.symbol,
+                    "side": pos.side,
+                    "amount": pos.amount,
+                    "entry_price": pos.entry_price,
+                    "stop_loss": pos.stop_loss,
+                    "take_profit": pos.take_profit,
+                    "bot_name": pos.bot_name,
+                    "opened_at": stamp(pos.opened_at),
+                }
+                for pos in self.positions.values()
+            ],
+            "closed_trades": [
+                {
+                    "bot_name": trade.bot_name,
+                    "symbol": trade.symbol,
+                    "side": trade.side,
+                    "amount": trade.amount,
+                    "entry_price": trade.entry_price,
+                    "exit_price": trade.exit_price,
+                    "pnl": trade.pnl,
+                    "opened_at": stamp(trade.opened_at),
+                    "closed_at": stamp(trade.closed_at),
+                }
+                for trade in self.closed_trades
+            ],
+        }
+
+    def load_state(self, data: dict | None) -> None:
+        if not data:
+            return
+        self.equity = float(data.get("equity", self.equity))
+        self.peak_equity = float(data.get("peak_equity", self.peak_equity))
+        self.daily_pnl = float(data.get("daily_pnl", 0))
+        reset = data.get("daily_reset_date")
+        if reset:
+            self.daily_reset_date = datetime.fromisoformat(str(reset)).date()
+        self.halted = bool(data.get("halted", False))
+        self.halt_reason = data.get("halt_reason")
+        self.positions = {}
+        for raw in data.get("positions") or []:
+            pos = Position(
+                symbol=raw["symbol"],
+                side=raw["side"],
+                amount=float(raw["amount"]),
+                entry_price=float(raw["entry_price"]),
+                stop_loss=raw.get("stop_loss"),
+                take_profit=raw.get("take_profit"),
+                bot_name=raw.get("bot_name") or "",
+                opened_at=datetime.fromisoformat(raw["opened_at"]),
+            )
+            self.positions[f"{pos.bot_name}:{pos.symbol}"] = pos
+        self.closed_trades = [
+            ClosedTrade(
+                bot_name=raw["bot_name"],
+                symbol=raw["symbol"],
+                side=raw["side"],
+                amount=float(raw["amount"]),
+                entry_price=float(raw["entry_price"]),
+                exit_price=float(raw["exit_price"]),
+                pnl=float(raw["pnl"]),
+                opened_at=datetime.fromisoformat(raw["opened_at"]),
+                closed_at=datetime.fromisoformat(raw["closed_at"]),
+            )
+            for raw in data.get("closed_trades") or []
+        ]
+
     def update_equity(self, equity: float) -> None:
         self.equity = equity
         if equity > self.peak_equity:
