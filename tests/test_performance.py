@@ -165,6 +165,7 @@ def test_dashboard_reads_real_allocation_and_closed_trades():
     assert 'id="storage-line"' in DASHBOARD_HTML
     assert "/performance" in DASHBOARD_HTML
     assert "portfolio_share" in PERFORMANCE_HTML
+    assert "Paper versus backtest" in PERFORMANCE_HTML
     assert "Risk mode: Moderate" in PERFORMANCE_HTML
     assert "Meme sniper is not leveraged." in PERFORMANCE_HTML
     assert "Paper forward test - did not pass all backtest criteria yet" in PERFORMANCE_HTML

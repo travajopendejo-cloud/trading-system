@@ -452,6 +452,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
         elif path == "/performance":
             self._send(PERFORMANCE_HTML.encode(), "text/html; charset=utf-8")
+        elif path == "/api/reality-check":
+            try:
+                data = self.get_performance().get("reality_check") or {}
+                self._send(json.dumps(data).encode(), "application/json")
+            except Exception as exc:
+                self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
         elif path == "/api/performance":
             try:
                 data = self.get_performance()
