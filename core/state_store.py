@@ -104,6 +104,22 @@ class StateStore:
                 recorded_at TEXT NOT NULL
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS trade_events (
+                event_key TEXT PRIMARY KEY,
+                recorded_at TEXT NOT NULL,
+                bot TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                action TEXT NOT NULL,
+                amount REAL NOT NULL,
+                price REAL NOT NULL,
+                notional_usd REAL NOT NULL,
+                realized_pnl REAL,
+                reason TEXT,
+                backfilled INTEGER NOT NULL
+            )
+            """,
         ]
         if self.mode == "postgres":
             statements[3] = """
@@ -344,6 +360,112 @@ class StateStore:
             else:
                 history.append({"scope": row[0], "equity": row[1], "recorded_at": row[2]})
         return history
+
+    def append_trade_events(self, events: list[dict[str, Any]]) -> None:
+        """Insert fill rows. The same event key is kept once, so a restart does not duplicate it."""
+        if not events:
+            return
+        if not self.enabled:
+            saved = self._memory.setdefault("trade_events", {})
+            for event in events:
+                key = str(event.get("event_key") or "")
+                if key and key not in saved:
+                    saved[key] = dict(event)
+            return
+        with self._lock:
+            for event in events:
+                values = (
+                    str(event.get("event_key") or ""),
+                    str(event.get("recorded_at") or _now()),
+                    str(event.get("bot") or ""),
+                    str(event.get("symbol") or ""),
+                    str(event.get("side") or ""),
+                    str(event.get("action") or ""),
+                    float(event.get("amount") or 0),
+                    float(event.get("price") or 0),
+                    float(event.get("notional_usd") or 0),
+                    None if event.get("realized_pnl") is None else float(event["realized_pnl"]),
+                    str(event.get("reason") or ""),
+                    1 if event.get("backfilled") else 0,
+                )
+                if self.mode == "sqlite":
+                    self._exec(
+                        """
+                        INSERT OR IGNORE INTO trade_events
+                        (event_key, recorded_at, bot, symbol, side, action, amount, price,
+                         notional_usd, realized_pnl, reason, backfilled)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        values,
+                    )
+                else:
+                    self._exec(
+                        """
+                        INSERT INTO trade_events
+                        (event_key, recorded_at, bot, symbol, side, action, amount, price,
+                         notional_usd, realized_pnl, reason, backfilled)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (event_key) DO NOTHING
+                        """,
+                        values,
+                    )
+            self._commit()
+
+    def trade_events(self, limit: int | None = None) -> list[dict[str, Any]]:
+        """Newest first. limit=None is the whole log."""
+        if not self.enabled:
+            rows = list(self._memory.get("trade_events", {}).values())
+        else:
+            with self._lock:
+                fetched = self._fetchall(
+                    """
+                    SELECT event_key, recorded_at, bot, symbol, side, action, amount, price,
+                           notional_usd, realized_pnl, reason, backfilled
+                    FROM trade_events
+                    ORDER BY recorded_at DESC, event_key DESC
+                    """,
+                    (),
+                )
+            rows = []
+            for row in fetched:
+                item = dict(row) if isinstance(row, sqlite3.Row) else {
+                    "event_key": row[0],
+                    "recorded_at": row[1],
+                    "bot": row[2],
+                    "symbol": row[3],
+                    "side": row[4],
+                    "action": row[5],
+                    "amount": row[6],
+                    "price": row[7],
+                    "notional_usd": row[8],
+                    "realized_pnl": row[9],
+                    "reason": row[10],
+                    "backfilled": row[11],
+                }
+                rows.append(item)
+        rows.sort(key=lambda item: (str(item.get("recorded_at") or ""), str(item.get("event_key") or "")), reverse=True)
+        if limit is not None:
+            rows = rows[: int(limit)]
+        cleaned = []
+        for item in rows:
+            pnl = item.get("realized_pnl")
+            cleaned.append(
+                {
+                    "event_key": item.get("event_key"),
+                    "recorded_at": item.get("recorded_at"),
+                    "bot": item.get("bot"),
+                    "symbol": item.get("symbol"),
+                    "side": item.get("side"),
+                    "action": item.get("action"),
+                    "amount": float(item.get("amount") or 0),
+                    "price": float(item.get("price") or 0),
+                    "notional_usd": float(item.get("notional_usd") or 0),
+                    "realized_pnl": None if pnl is None else float(pnl),
+                    "reason": item.get("reason") or "",
+                    "backfilled": bool(item.get("backfilled")),
+                }
+            )
+        return cleaned
 
     def _exec(self, sql: str, params: tuple = ()) -> None:
         self._conn.execute(self._translate(sql), params)

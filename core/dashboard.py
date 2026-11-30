@@ -171,7 +171,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="card positions" style="grid-column: 1 / -1;">
-      <h2>Trade History (Last 15)</h2>
+      <h2>Trade log</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>When</th>
+            <th>Bot</th>
+            <th>What happened</th>
+            <th>Realized</th>
+          </tr>
+        </thead>
+        <tbody id="trade-log-body">
+          <tr><td colspan="4" style="color:var(--muted)">No fills yet</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card positions" style="grid-column: 1 / -1;">
+      <h2>Closed trades</h2>
       <table>
         <thead>
           <tr>
@@ -338,7 +355,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <td>${fmtPx(p.entry_price)}</td>
           </tr>`).join('');
 
-      // Trade History
+      const logBody = document.getElementById('trade-log-body');
+      const tradeLog = data.trade_log || [];
+      logBody.innerHTML = tradeLog.length === 0
+        ? '<tr><td colspan="4" style="color:var(--muted)">No fills yet</td></tr>'
+        : tradeLog.map(event => {
+            const pnl = event.realized_pnl;
+            const pnlText = pnl == null ? '—' : (pnl >= 0 ? '+' : '') + Number(pnl).toFixed(2);
+            const pnlColor = pnl == null ? 'var(--muted)' : (pnl >= 0 ? 'var(--green)' : 'var(--red)');
+            const when = event.recorded_at ? String(event.recorded_at).replace('T', ' ').replace('Z', ' UTC') : '—';
+            return `
+              <tr>
+                <td>${when}</td>
+                <td>${event.bot || ''}</td>
+                <td>${event.summary || ''}</td>
+                <td style="color:${pnlColor}">${pnlText}</td>
+              </tr>`;
+          }).join('');
+
+      // Closed trades
       const tradesBody = document.getElementById('trades-body');
       const trades = data.closed_trades || [];
       tradesBody.innerHTML = trades.length === 0
@@ -420,6 +455,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     control_bot: Callable[[str, str], dict[str, Any]] = lambda b, a: {}
     get_metrics: Callable[[], bytes] = lambda: b"# no metrics\n"
     get_performance: Callable[[], dict[str, Any]] = lambda: {}
+    get_trades: Callable[[], dict[str, Any]] = lambda: {"trades": []}
     touch_heartbeat: Callable[[], None] | None = None
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -455,6 +491,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif path == "/api/reality-check":
             try:
                 data = self.get_performance().get("reality_check") or {}
+                self._send(json.dumps(data).encode(), "application/json")
+            except Exception as exc:
+                self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
+        elif path == "/api/trades":
+            try:
+                # Read the callback from the class so a plain function is not bound to the handler.
+                getter = getattr(type(self), "get_trades", None)
+                data = getter() if getter is not None else {"trades": []}
                 self._send(json.dumps(data).encode(), "application/json")
             except Exception as exc:
                 self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
@@ -511,6 +555,7 @@ class DashboardServer:
         control_bot: Callable[[str, str], dict[str, Any]] | None = None,
         get_metrics: Callable[[], bytes] | None = None,
         get_performance: Callable[[], dict[str, Any]] | None = None,
+        get_trades: Callable[[], dict[str, Any]] | None = None,
         touch_heartbeat: Callable[[], None] | None = None,
     ) -> None:
         self.host = host
@@ -519,6 +564,7 @@ class DashboardServer:
         self._control_bot = control_bot or (lambda b, a: {"ok": False})
         self._get_metrics = get_metrics or (lambda: b"# no metrics\n")
         self._get_performance = get_performance or (lambda: {})
+        self._get_trades = get_trades or (lambda: {"trades": []})
         self._touch_heartbeat = touch_heartbeat
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -529,6 +575,7 @@ class DashboardServer:
         handler.control_bot = self._control_bot  # type: ignore
         handler.get_metrics = self._get_metrics  # type: ignore
         handler.get_performance = self._get_performance  # type: ignore
+        handler.get_trades = self._get_trades  # type: ignore
         handler.touch_heartbeat = self._touch_heartbeat  # type: ignore
 
         self._server = HTTPServer((self.host, self.port), handler)

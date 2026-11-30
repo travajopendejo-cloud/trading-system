@@ -19,6 +19,7 @@ from meme_sniper.core.settings import describe_rpc, helius_api_key, solana_rpc_u
 from meme_sniper.core.sniper import MemeSniper, assert_paper_only
 from meme_sniper.core.wallet_copy import TRACKED_WALLETS
 from meme_sniper.core.wallet_monitor import WalletMonitor
+from core.trade_log import RESIZE_FRACTION, _event
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,8 @@ class MemeSniperService:
         self.cycles = 0
         self._attempts: dict[str, int] = {}
         self.store = None
+        self._sniper_amounts: dict[str, float] = {}
+        self._sniper_seen_trades: set[tuple] = set()
 
     def use_allocated_capital(self) -> None:
         """An empty book uses the configured slice, not a stale saved bankroll."""
@@ -88,6 +91,97 @@ class MemeSniperService:
             if signature not in self.wallets.seen:
                 self.wallets.seen.add(str(signature))
                 self.wallets.seen_order.append(str(signature))
+        self._remember_sniper_book()
+
+    def _remember_sniper_book(self) -> None:
+        self._sniper_amounts = {pos.symbol: float(pos.amount) for pos in self.sniper.risk.positions.values()}
+        self._sniper_seen_trades = {self._sniper_trade_key(trade) for trade in self.sniper.risk.closed_trades}
+
+    @staticmethod
+    def _sniper_trade_key(trade) -> tuple:
+        closed = trade.closed_at.isoformat() if getattr(trade, "closed_at", None) else ""
+        return (trade.symbol, closed, round(float(trade.amount), 8), trade.reason)
+
+    def _record_sniper_fills(self) -> None:
+        """Write fills that happened after the saved book. Restored rows are not logged again."""
+        if self.store is None:
+            return
+        current = {pos.symbol: pos for pos in self.sniper.risk.positions.values()}
+        events = []
+        for symbol, pos in current.items():
+            old_amount = self._sniper_amounts.get(symbol, 0.0)
+            if old_amount > 0:
+                continue
+            opened = pos.entry_time.isoformat() if pos.entry_time else None
+            events.append(
+                _event(
+                    bot="meme_sniper",
+                    symbol=symbol,
+                    side="long",
+                    action="open",
+                    amount=pos.amount,
+                    price=pos.entry_price,
+                    reason="rebalance",
+                    decision_date=opened or "",
+                    realized_pnl=None,
+                    recorded_at=opened,
+                    event_key=f"open|meme_sniper|{symbol}|long|{round(float(pos.entry_price), 8)}",
+                )
+            )
+        for trade in self.sniper.risk.closed_trades:
+            key = self._sniper_trade_key(trade)
+            if key in self._sniper_seen_trades:
+                continue
+            still = current.get(trade.symbol)
+            action = "reduce" if still is not None and still.amount > 0 else "close"
+            old_amount = self._sniper_amounts.get(trade.symbol, trade.amount)
+            if action == "reduce" and old_amount > 0 and trade.amount < old_amount * RESIZE_FRACTION:
+                self._sniper_seen_trades.add(key)
+                continue
+            text = (trade.reason or "").lower()
+            if text in {"sl", "stop", "stop-out", "time"}:
+                reason = "stop-out"
+            else:
+                reason = "rebalance"
+            closed = trade.closed_at.isoformat() if trade.closed_at else None
+            events.append(
+                _event(
+                    bot="meme_sniper",
+                    symbol=trade.symbol,
+                    side="long",
+                    action=action,
+                    amount=trade.amount,
+                    price=trade.exit_price,
+                    reason=reason,
+                    decision_date=closed or "",
+                    realized_pnl=trade.pnl,
+                    recorded_at=closed,
+                    event_key="|".join(["meme_sniper", closed or "", trade.symbol, action, "long", f"{trade.amount:.8f}"]),
+                )
+            )
+        grown = []
+        for symbol, pos in current.items():
+            old_amount = self._sniper_amounts.get(symbol, 0.0)
+            if old_amount <= 0 or pos.amount <= old_amount:
+                continue
+            added = pos.amount - old_amount
+            if added < max(old_amount, pos.amount) * RESIZE_FRACTION:
+                continue
+            grown.append(
+                _event(
+                    bot="meme_sniper",
+                    symbol=symbol,
+                    side="long",
+                    action="increase",
+                    amount=added,
+                    price=pos.entry_price,
+                    reason="rebalance",
+                    decision_date="",
+                    realized_pnl=None,
+                )
+            )
+        self.store.append_trade_events(events + grown)
+        self._remember_sniper_book()
 
     def snapshot_state(self) -> dict:
         return {
@@ -99,6 +193,7 @@ class MemeSniperService:
     def _persist(self) -> None:
         if self.store is None:
             return
+        self._record_sniper_fills()
         self.store.save_blob("meme_sniper", self.snapshot_state())
         self.store.record_equity("meme_sniper", self.sniper.risk.capital)
 
