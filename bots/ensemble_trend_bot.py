@@ -8,6 +8,7 @@ import logging
 from backtest.data import ensure_cache, frame_from_rows
 from backtest.ensemble import MAX_GROSS_LEVERAGE, EnsembleParams, simulate_portfolio
 from core.daily_schedule import dates_to_catch_up, slice_frames
+from core.positions import blend_entry, coin_position, entry_from_orders
 from core.portfolio_guard import PortfolioGuard
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ class EnsembleTrendBot:
         self.guard: PortfolioGuard | None = None
         self.weights: dict[str, float] = {}
         self.last_prices: dict[str, float] = {}
+        self.entry_prices: dict[str, float] = {}
         self.paper_orders: list[dict] = []
         self.last_decision_date: str | None = None
         self.store = None
@@ -80,11 +82,14 @@ class EnsembleTrendBot:
         self.last_decision_date = saved.get("last_decision_date")
         self.weights = dict(saved.get("weights") or {})
         self.last_prices = dict(saved.get("prices") or {})
+        self.entry_prices = {key: float(value) for key, value in (saved.get("entry_prices") or {}).items()}
         self.paper_orders = list(saved.get("orders") or [])
         if saved.get("equity") is not None:
             self.equity = float(saved["equity"])
         if saved.get("status_note"):
             self.status_note = saved["status_note"]
+        self._fill_missing_entries()
+        self._persist()
 
     def attach_guard(self, guard: PortfolioGuard) -> None:
         self.guard = guard
@@ -166,6 +171,11 @@ class EnsembleTrendBot:
                 }
             )
             self.last_prices[symbol] = price
+            entry = blend_entry(self.entry_prices.get(symbol), old_weight, new_weight, fill)
+            if entry is None:
+                self.entry_prices.pop(symbol, None)
+            else:
+                self.entry_prices[symbol] = entry
         self.weights = targets
         self.last_decision_date = decision_date
         self.paper_orders.extend(orders)
@@ -208,28 +218,40 @@ class EnsembleTrendBot:
                 "last_decision_date": self.last_decision_date,
                 "weights": self.weights,
                 "prices": self.last_prices,
+                "entry_prices": self.entry_prices,
                 "orders": self.paper_orders,
                 "equity": self.equity,
                 "status_note": self.status_note,
             },
         )
         store.save_orders(self.name, self.paper_orders)
-        store.replace_positions(
-            self.name,
-            [
-                {
-                    "symbol": symbol,
-                    "side": "long" if weight > 0 else "short",
-                    "amount": abs(weight),
-                    "entry_price": self.last_prices.get(symbol),
-                }
-                for symbol, weight in self.weights.items()
-                if abs(weight) > 1e-9
-            ],
-        )
+        store.replace_positions(self.name, self._position_rows())
         store.record_equity(self.name, self.equity)
         if self.guard is not None:
             store.save_blob("portfolio_guard", self.guard.export_state())
+
+    def _fill_missing_entries(self) -> None:
+        for symbol in list(self.weights):
+            if self.entry_prices.get(symbol):
+                continue
+            entry = entry_from_orders(self.paper_orders, symbol)
+            if entry:
+                self.entry_prices[symbol] = entry
+
+    def _position_rows(self) -> list[dict]:
+        rows = []
+        for symbol, weight in self.weights.items():
+            if abs(weight) <= 1e-9:
+                continue
+            price = self.entry_prices.get(symbol) or self.last_prices.get(symbol) or 0
+            sized = coin_position(weight, self.equity, price) if price else {"amount": abs(weight)}
+            rows.append({
+                "symbol": symbol,
+                "side": "long" if weight > 0 else "short",
+                "amount": abs(sized["amount"]),
+                "entry_price": self.entry_prices.get(symbol) or self.last_prices.get(symbol),
+            })
+        return rows
 
     def _rebalance(self) -> None:
         symbols = {
