@@ -23,6 +23,7 @@ capital_allocation:
   # After the meme sniper's 10%: trend $8,000, swing $1,000.
   ensemble_trend: 8.0
   swing: 1.0
+  chop_bot: 0
   trend_bot: 0
   mean_reversion_bot: 0
   breakout_bot: 0
@@ -63,6 +64,10 @@ bots:
     # Paper forward test. The saved swing backtest did not pass every rule.
     enabled: true
     config_file: config/swing.yaml
+  - name: chop_bot
+    # Off. Funding carry could not be scored, and chop mean reversion failed.
+    enabled: false
+    config_file: config/chop_bot.yaml
   - name: trend_bot
     enabled: false
     config_file: config/trend_bot.yaml

@@ -17,6 +17,7 @@ from core.dashboard import DashboardServer
 from bots.trend_bot import TrendBot
 from bots.mean_reversion_bot import MeanReversionBot
 from bots.breakout_bot import BreakoutBot
+from bots.chop_bot import ChopBot
 from bots.ensemble_trend_bot import EnsembleTrendBot
 from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
@@ -63,6 +64,7 @@ BOT_REGISTRY = {
     "mean_reversion_bot": MeanReversionBot,
     "breakout_bot": BreakoutBot,
     "ensemble_trend": EnsembleTrendBot,
+    "chop_bot": ChopBot,
     "swing": SwingBot,
 }
 
