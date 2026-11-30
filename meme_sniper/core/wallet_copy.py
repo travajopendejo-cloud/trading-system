@@ -59,12 +59,12 @@ TRACKED_WALLETS: list[TrackedWallet] = [
         notes=(
             "Checked on Solana on Nov 19, 2026. The account exists, holds about 910 SOL, "
             "and holds dozens of real-size pump.fun tokens. Public pages (Defined.fi, Vybe, "
-            "KolQuest) label this address as Cented. Evening recheck: no measurable hold "
-            "time, so this wallet is not copied."
+            "KolQuest) label this address as Cented. Evening recheck failed: no measurable "
+            "hold time. Disabled. It is not copied."
         ),
         copy_allowed=False,
         max_copy_usd=90.0,
-        enabled=True,
+        enabled=False,
         checks_out=True,
         needs_reverification=True,
     ),
@@ -74,11 +74,11 @@ TRACKED_WALLETS: list[TrackedWallet] = [
         notes=(
             "Checked on Solana on Nov 19, 2026. The account exists, holds about 600 SOL, "
             "and holds nearly 200 real-size pump.fun tokens. Public pages label it as Decu "
-            "(@notdecu). Evening recheck: no measurable hold time, so this wallet is not copied."
+            "(@notdecu). Evening recheck failed: no measurable hold time. Disabled. It is not copied."
         ),
         copy_allowed=False,
         max_copy_usd=85.0,
-        enabled=True,
+        enabled=False,
         checks_out=True,
         needs_reverification=True,
     ),
@@ -90,11 +90,12 @@ TRACKED_WALLETS: list[TrackedWallet] = [
             "tokens, and signed a buy that spent about $200 USDC on a pump.fun coin. pump.fun "
             "has a profile for this address. Kept on. That profile says not to copy him; this "
             "bot only paper-trades. Evening recheck found one signer buy with another "
-            "wallet selling that coin in the same transaction, and no completed hold. Not copied."
+            "wallet selling that coin in the same transaction, and no completed hold. "
+            "Disabled. It is not copied."
         ),
         copy_allowed=False,
         max_copy_usd=80.0,
-        enabled=True,
+        enabled=False,
         checks_out=True,
         needs_reverification=True,
     ),

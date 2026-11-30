@@ -55,7 +55,6 @@ class SwingBot:
     def attach_guard(self, guard: PortfolioGuard) -> None:
         self.guard = guard
         guard.update_bot(self.name, self.equity)
-        guard.update_portfolio(self.equity)
 
     async def start(self) -> None:
         if self.running:
@@ -125,7 +124,6 @@ class SwingBot:
         self.paper_orders.extend(orders)
         if self.guard is not None:
             self.guard.update_bot(self.name, self.equity)
-            self.guard.update_portfolio(self.equity)
         blocked = regime is not None and not regime.get(decision_date, False)
         if blocked and not any(weight > 0 for weight in targets.values()):
             self.status_note = FORWARD_TEST_LABEL + ". Bitcoin is under its 200-day average, so this bot stays in cash."

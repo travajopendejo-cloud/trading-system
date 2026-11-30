@@ -116,6 +116,18 @@ def test_performance_math_from_closed_trades():
     assert empty["equity_curve"][0]["equity"] == 1000
 
 
+def test_mock_env_is_reported_as_paper(monkeypatch):
+    from core.orchestrator import Orchestrator
+
+    monkeypatch.setenv("TRADING_MODE", "mock")
+    orchestrator = Orchestrator(load_global_config("config/global.yaml"))
+    status = orchestrator.get_status()
+    assert status["mode"] == "paper"
+    assert status["equity"] == 10000
+    assert status["risk_guard"]["state"] == "normal"
+    assert status["risk_guard"]["scale"] == 1.0
+
+
 def test_dashboard_reads_real_allocation_and_closed_trades():
     from core.dashboard import DASHBOARD_HTML
     from core.orchestrator import Orchestrator

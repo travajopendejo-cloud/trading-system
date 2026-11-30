@@ -44,6 +44,29 @@ def test_caps_keep_one_coin_at_40_percent_and_gross_at_100():
     assert sum(capped.values()) <= 1.0 + 1e-9
 
 
+def test_guard_does_not_treat_bot_slices_as_an_account_crash():
+    """The live bug: $8,000 trend peak, then $1,000 swing slice, account still $10,000."""
+    guard = PortfolioGuard()
+    guard.update_bot("ensemble_trend", 8000)
+    guard.update_bot("swing", 1000)
+    guard.load_state({"equity": 1000, "peak": 8000, "bot_equity": {"ensemble_trend": 8000, "swing": 1000}, "bot_peak": {"ensemble_trend": 8000, "swing": 1000}, "paused_bots": []})
+    assert guard.status()["state"] == "cash"
+    assert guard.status()["drawdown_pct"] == -87.5
+    guard.note_account(10000, realized_pnl=0)
+    status = guard.status()
+    assert status["state"] == "normal"
+    assert status["drawdown_pct"] == 0
+    assert status["scale"] == 1.0
+
+    guard.note_account(10000, realized_pnl=0)
+    guard.update_bot("swing", 1000)
+    assert guard.exposure_scale("ensemble_trend") == 1.0
+    guard.update_portfolio(8200)
+    fallen = guard.status()
+    assert fallen["state"] == "cash"
+    assert fallen["scale"] == 0.0
+
+
 def test_guard_halves_then_goes_to_cash_and_pauses_a_bot():
     guard = PortfolioGuard()
     guard.update_portfolio(100)
