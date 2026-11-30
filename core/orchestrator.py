@@ -644,6 +644,7 @@ class Orchestrator:
             "rpc": None,
             "helius": False,
             "rejections": [],
+            "scanner": {"enabled": False, "candidates": [], "rejections": []},
             "copying": [],
         }
         try:

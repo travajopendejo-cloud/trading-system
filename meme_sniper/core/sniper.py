@@ -52,6 +52,17 @@ class MemeSniper:
         self.tp1_fraction = min(0.9, max(0.1, fraction))
         self.trail_pct = float(risk_cfg.get("trail_pct", 0.20))
         self.rejections: list[dict[str, str]] = []
+        scanner_cfg = config.get("scanner") or {}
+        self.scanner_max_usd = float(scanner_cfg.get("max_position_usd", 25))
+        self.scanner_max_positions = int(scanner_cfg.get("max_open_positions", 5))
+        self.scanner_reentry_hours = float(scanner_cfg.get("reentry_hours", 24))
+        self.scanner_cost_rate = float(scanner_cfg.get("cost_rate", 0.02))
+        self.scanner_tp_multiple = float(scanner_cfg.get("take_profit_multiple", 2))
+        self.scanner_second_multiple = float(scanner_cfg.get("second_target_multiple", 3))
+        self.scanner_tp_fraction = float(scanner_cfg.get("take_profit_fraction", 0.5))
+        self.scanner_stop_pct = float(scanner_cfg.get("stop_loss_pct", 0.30))
+        self.scanner_time_stop_hours = float(scanner_cfg.get("time_stop_hours", 72))
+        self.scanner_recent: dict[str, datetime] = {}
 
     def evaluate_token(self, token: TokenInfo) -> tuple[bool, str]:
         can_open, reason = self.risk.can_open()
@@ -104,6 +115,8 @@ class MemeSniper:
         if not pos:
             return None
         moment = now or datetime.now(timezone.utc)
+        if str(pos.source).startswith("scanner"):
+            return self._check_scanner_exit(key, pos, current_price, moment)
         age_minutes = (moment - pos.entry_time).total_seconds() / 60.0
         if pos.tp1_done:
             pos.peak_price = max(pos.peak_price or current_price, current_price)
@@ -129,6 +142,97 @@ class MemeSniper:
         self.risk.reduce_position(key, sell_amount, order["price"], "tp1", now=moment)
         logger.info("TP1 hit on %s – sold one third and moved the stop to breakeven", pos.symbol)
         return "tp1"
+
+    def scanner_size_usd(self) -> float:
+        """At most $25, and never more than the paper cash that is left."""
+        return max(0.0, min(self.scanner_max_usd, self.risk.capital))
+
+    def scanner_block_reason(self, token: TokenInfo, now: datetime | None = None) -> str | None:
+        moment = now or datetime.now(timezone.utc)
+        self.risk.roll_day(moment)
+        if self.risk.halted:
+            return self.risk.halt_reason or "Halted"
+        if self.risk.daily_pnl <= -self.risk.daily_loss_limit:
+            return "Daily loss limit hit"
+        if len(self.risk.positions) >= self.scanner_max_positions:
+            return "Max open positions reached"
+        if self.scanner_size_usd() < 1:
+            return "Not enough paper capital left"
+        last = self.scanner_recent.get(token.address or token.symbol)
+        if last is not None and (moment - last).total_seconds() < self.scanner_reentry_hours * 3600:
+            return "Already traded this coin in the last 24h"
+        if self._key(token) in self.risk.positions:
+            return "Already in a paper position"
+        return None
+
+    def open_scanner_trade(self, token: TokenInfo, now: datetime | None = None) -> Position | None:
+        """Paper buy after the scanner filters. Leverage stays off."""
+        reason = self.scanner_block_reason(token, now=now)
+        if reason:
+            self.note_rejection(token.symbol, reason)
+            return None
+        saved = self.executor.cost_rate
+        self.executor.cost_rate = self.scanner_cost_rate
+        try:
+            position = self._buy(token, self._key(token), self.scanner_size_usd(), "scanner")
+        finally:
+            self.executor.cost_rate = saved
+        if position is not None:
+            self.scanner_recent[token.address or token.symbol] = now or datetime.now(timezone.utc)
+            position.stop_loss = position.entry_price * (1.0 - self.scanner_stop_pct)
+        return position
+
+    def _check_scanner_exit(self, key: str, pos: Position, price: float, moment: datetime) -> str | None:
+        if price <= pos.entry_price * (1.0 - self.scanner_stop_pct):
+            self._scanner_exit_all(key, price, "stop", moment)
+            return "stop"
+        age_hours = (moment - pos.entry_time).total_seconds() / 3600.0
+        if self.scanner_time_stop_hours > 0 and age_hours >= self.scanner_time_stop_hours:
+            self._scanner_exit_all(key, price, "time", moment)
+            return "time"
+        if not pos.tp1_done and price >= pos.entry_price * self.scanner_tp_multiple:
+            sold = self._scanner_reduce(key, pos, price, self.scanner_tp_fraction, "2x", moment)
+            if sold:
+                pos.tp1_done = True
+                return "2x"
+            return None
+        if pos.tp1_done and price >= pos.entry_price * self.scanner_second_multiple:
+            self._scanner_exit_all(key, price, "3x", moment)
+            return "3x"
+        return None
+
+    def _scanner_reduce(
+        self,
+        key: str,
+        pos: Position,
+        price: float,
+        fraction: float,
+        reason: str,
+        moment: datetime,
+    ) -> bool:
+        original = pos.original_amount or pos.amount
+        sell_amount = min(original * fraction, pos.amount)
+        if sell_amount <= 0:
+            return False
+        saved = self.executor.cost_rate
+        self.executor.cost_rate = self.scanner_cost_rate
+        try:
+            order = self.executor.sell(pos.symbol, sell_amount, price)
+        finally:
+            self.executor.cost_rate = saved
+        if order["status"] != "filled":
+            return False
+        self.risk.reduce_position(key, sell_amount, order["price"], reason, now=moment)
+        return True
+
+    def _scanner_exit_all(self, key: str, price: float, reason: str, moment: datetime) -> None:
+        saved = self.executor.cost_rate
+        self.executor.cost_rate = self.scanner_cost_rate
+        try:
+            self._exit_all(key, price, reason, moment)
+        finally:
+            self.executor.cost_rate = saved
+        self.scanner_recent[key] = moment
 
     def note_rejection(self, symbol: str, reason: str) -> None:
         self.rejections.append(

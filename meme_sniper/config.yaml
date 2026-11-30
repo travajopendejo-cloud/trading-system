@@ -31,6 +31,27 @@ risk:
 sources:
   discovery: true                # New tokens from DexScreener, and pump.fun when it answers
   wallet_copy: false             # Copying stays off. The checked wallets did not pass.
+
+# Safety-filtered scanner. It paper-trades only, on the same $200 slice.
+# Wallet copy stays off. These limits are dollar caps, not a leverage setting.
+scanner:
+  enabled: true
+  interval_seconds: 180
+  max_position_usd: 25
+  max_open_positions: 5
+  reentry_hours: 24
+  min_liquidity_usd: 100000
+  min_age_hours: 24
+  max_volume_to_liquidity: 20
+  min_lp_locked_pct: 80
+  max_top10_holders_pct: 30
+  cost_rate: 0.02
+  take_profit_multiple: 2
+  second_target_multiple: 3
+  take_profit_fraction: 0.5
+  stop_loss_pct: 0.30
+  time_stop_hours: 72
+  include_eth_base: false
   poll_interval_seconds: 45
   max_token_age_minutes: 180     # Ignore discovery tokens older than this
   max_tokens_per_poll: 3
