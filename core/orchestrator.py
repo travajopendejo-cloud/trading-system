@@ -418,7 +418,27 @@ class Orchestrator:
             "shorts_comparison": backtests.get("shorts_comparison"),
             "calendar": calendar_pnl(combined, bots=[(row["key"], row["name"]) for row in rows]),
             "risk_guard": self.guard.status(),
+            "reality_check": self.reality_check(),
         }
+
+    def reality_check(self) -> dict:
+        """Compare marked paper results with the backtest. This does not trade."""
+        from backtest.reality import judge_drift
+
+        points = []
+        if self.store is not None and self.store.enabled:
+            points = self.store.equity_history("ensemble_trend")
+        if len(points) < 2:
+            return judge_drift(None, None, len(points))
+        start = float(points[0]["equity"])
+        end = float(points[-1]["equity"])
+        live = None if start == 0 else (end / start - 1.0) * 100.0
+        # The saved backtest is the expectation until a same-window rerun is stored.
+        expected = None
+        blob = self.store.load_blob("reality_backtest_return_pct")
+        if isinstance(blob, dict) and blob.get("return_pct") is not None:
+            expected = float(blob["return_pct"])
+        return judge_drift(live, expected, len(points))
 
     def _calendar(self) -> dict:
         trades = []

@@ -368,6 +368,18 @@ PERFORMANCE_HTML = r"""<!DOCTYPE html>
       </article>`;
     }
 
+    function realityBlock(report) {
+      const row = report || {};
+      const mark = row.drift ? 'red' : 'green';
+      const live = row.live_return_pct == null ? '—' : row.live_return_pct + '%';
+      const back = row.backtest_return_pct == null ? '—' : row.backtest_return_pct + '%';
+      return `<article class="card">
+        <p class="hint">${row.note || 'No check yet.'}</p>
+        <p>Status: <strong class="${mark}">${row.status || 'not_enough_live_data'}</strong></p>
+        <p class="hint">Live return ${live}. Backtest return ${back}. Costs: ${row.costs || '0.10% fee plus 0.10% slippage per side'}.</p>
+      </article>`;
+    }
+
     function render(data) {
       const alloc = data.allocation || [];
       const pills = alloc.map(a => `<span class="pill"><strong>${a.name}</strong> ${Number(a.pct).toFixed(1)}% · ${money(a.usd)}</span>`).join('');
@@ -378,6 +390,8 @@ PERFORMANCE_HTML = r"""<!DOCTYPE html>
           <div class="split">${pills}</div>
           <p class="hint" style="margin-top:12px">To change the meme sniper's share, edit <code>portfolio_share</code> in <code>config/global.yaml</code>. Use 0.10 to 0.30 (10% to 30%). It is 0.10 right now. The trend bot gets $8,000 and the swing bot gets $1,000 on a $10,000 account. Then restart the app.</p>
         </section>
+        <h2 class="section-title">Paper versus backtest</h2>
+        ${realityBlock(data.reality_check)}
         <h2 class="section-title">Backtest results</h2>
         ${backtestBlock(data)}
         <h2 class="section-title">Leverage comparison</h2>

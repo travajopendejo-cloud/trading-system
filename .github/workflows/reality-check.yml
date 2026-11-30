@@ -1,0 +1,15 @@
+# Once a week, ask the live paper site to compare itself with the backtest.
+# The site does the math. This job does not place a trade and has no secrets.
+name: reality-check
+
+on:
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run the weekly paper-versus-backtest check
+        run: curl --fail --silent --show-error --max-time 120 https://trading-system-v2.onrender.com/api/reality-check
