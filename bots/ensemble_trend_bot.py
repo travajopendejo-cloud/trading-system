@@ -9,6 +9,7 @@ from backtest.data import ensure_cache, frame_from_rows
 from backtest.ensemble import MAX_GROSS_LEVERAGE, EnsembleParams, simulate_portfolio
 from core.daily_schedule import dates_to_catch_up, slice_frames
 from core.positions import blend_entry, coin_position, entry_from_orders
+from core.trade_log import events_for_weight_change, fill_reason
 from core.portfolio_guard import PortfolioGuard
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ class EnsembleTrendBot:
         self.last_prices: dict[str, float] = {}
         self.entry_prices: dict[str, float] = {}
         self.paper_orders: list[dict] = []
+        self._log_events: list[dict] = []
         self.last_decision_date: str | None = None
         self.store = None
         self.status_note = FORWARD_TEST
@@ -171,11 +173,28 @@ class EnsembleTrendBot:
                 }
             )
             self.last_prices[symbol] = price
+            previous_entry = self.entry_prices.get(symbol)
+            scale = self.guard.exposure_scale(self.name) if self.guard else 1.0
+            stopped = bool(self.guard and self.name in self.guard.paused_bots)
+            self._log_events.extend(
+                events_for_weight_change(
+                    bot=self.name,
+                    symbol=symbol,
+                    old_weight=old_weight,
+                    new_weight=new_weight,
+                    equity=self.equity,
+                    price=fill,
+                    entry_price=previous_entry,
+                    reason=fill_reason(old_weight, new_weight, scale, stopped),
+                    decision_date=decision_date,
+                )
+            )
             entry = blend_entry(self.entry_prices.get(symbol), old_weight, new_weight, fill)
             if entry is None:
                 self.entry_prices.pop(symbol, None)
             else:
                 self.entry_prices[symbol] = entry
+        self._flush_log()
         self.weights = targets
         self.last_decision_date = decision_date
         self.paper_orders.extend(orders)
@@ -225,10 +244,16 @@ class EnsembleTrendBot:
             },
         )
         store.save_orders(self.name, self.paper_orders)
+        self._flush_log()
         store.replace_positions(self.name, self._position_rows())
         store.record_equity(self.name, self.equity)
         if self.guard is not None:
             store.save_blob("portfolio_guard", self.guard.export_state())
+
+    def _flush_log(self) -> None:
+        if self.store is not None and self._log_events:
+            self.store.append_trade_events(self._log_events)
+        self._log_events = []
 
     def _fill_missing_entries(self) -> None:
         for symbol in list(self.weights):

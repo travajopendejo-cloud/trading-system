@@ -22,6 +22,7 @@ from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
 from core.live_prices import latest_price
 from core.positions import coin_position, entry_from_orders, unrealized_pnl
+from core.trade_log import backfill_open_event, with_summary
 from core.performance import calendar_pnl, summarize
 from core.portfolio_guard import PortfolioGuard
 from core.state_store import StateStore
@@ -187,6 +188,7 @@ class Orchestrator:
             control_bot=self._sync_control_bot,
             get_metrics=self.metrics.generate,
             get_performance=self.get_performance,
+            get_trades=self.get_trade_log,
             touch_heartbeat=self.touch_heartbeat,
         )
         self.dashboard.start()
@@ -329,7 +331,67 @@ class Orchestrator:
             "calendar": self._calendar(),
             "storage_mode": self.store.mode if self.store.mode != "sqlite" else "database",
             "last_heartbeat": self.store.last_heartbeat(),
+            "trade_log": self.trade_log(limit=200),
         }
+
+    def trade_log(self, limit: int | None = None) -> list[dict]:
+        self._backfill_trade_log()
+        return [with_summary(row) for row in self.store.trade_events(limit=limit)]
+
+    def get_trade_log(self) -> dict:
+        return {"trades": self.trade_log(limit=None)}
+
+    def _backfill_trade_log(self) -> None:
+        """An open position with no fill row gets one open event so the log is not blank."""
+        try:
+            existing = {(row["bot"], row["symbol"]) for row in self.store.trade_events()}
+        except Exception:
+            return
+        events = []
+        for name, bot in self.bots.items():
+            if not hasattr(bot, "_position_rows"):
+                continue
+            opened_on: dict[str, str] = {}
+            for order in getattr(bot, "paper_orders", []) or []:
+                symbol = str(order.get("symbol") or "")
+                if symbol and symbol not in opened_on and order.get("date"):
+                    opened_on[symbol] = str(order["date"])
+            for pos in bot._position_rows():
+                symbol = str(pos.get("symbol") or "")
+                if not symbol or (name, symbol) in existing:
+                    continue
+                event = backfill_open_event(
+                    bot=name,
+                    symbol=symbol,
+                    side=str(pos.get("side") or "long"),
+                    amount=float(pos.get("amount") or 0),
+                    entry_price=pos.get("entry_price"),
+                    opened_at=opened_on.get(symbol),
+                )
+                if event:
+                    events.append(event)
+                    existing.add((name, symbol))
+        service = getattr(self, "meme_sniper", None)
+        sniper = getattr(service, "sniper", None) if service is not None else None
+        risk = getattr(sniper, "risk", None) if sniper is not None else None
+        if risk is not None:
+            for pos in risk.positions.values():
+                if ("meme_sniper", pos.symbol) in existing:
+                    continue
+                opened = pos.entry_time.isoformat() if getattr(pos, "entry_time", None) else None
+                event = backfill_open_event(
+                    bot="meme_sniper",
+                    symbol=pos.symbol,
+                    side="long",
+                    amount=float(pos.amount),
+                    entry_price=pos.entry_price,
+                    opened_at=opened,
+                )
+                if event:
+                    events.append(event)
+                    existing.add(("meme_sniper", pos.symbol))
+        if events:
+            self.store.append_trade_events(events)
 
     def _reported_mode(self) -> str:
         """mock and demo still paper-trade. The badge should not say MOCK."""
