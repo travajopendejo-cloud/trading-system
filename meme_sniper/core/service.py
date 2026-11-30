@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -16,6 +17,7 @@ from meme_sniper.core.http_client import HttpJson
 from meme_sniper.core.parsers import ObservedBuy
 from meme_sniper.core.safety import SafetyChecker
 from meme_sniper.core.settings import describe_rpc, helius_api_key, solana_rpc_url
+from meme_sniper.core.scanner import MemeScanner
 from meme_sniper.core.sniper import MemeSniper, assert_paper_only
 from meme_sniper.core.wallet_copy import TRACKED_WALLETS
 from meme_sniper.core.wallet_monitor import WalletMonitor
@@ -67,6 +69,12 @@ class MemeSniperService:
         self.store = None
         self._sniper_amounts: dict[str, float] = {}
         self._sniper_seen_trades: set[tuple] = set()
+        scanner_cfg = config.get("scanner") or {}
+        self.scanner_enabled = bool(scanner_cfg.get("enabled", True))
+        self.scanner = MemeScanner(self.http, config)
+        self.scanner_candidates: list[dict[str, Any]] = []
+        self.scanner_rejections: list[dict[str, str]] = []
+        self._scanner_checked_at = 0.0
 
     def use_allocated_capital(self) -> None:
         """An empty book uses the configured slice, not a stale saved bankroll."""
@@ -92,6 +100,13 @@ class MemeSniperService:
                 self.wallets.seen.add(str(signature))
                 self.wallets.seen_order.append(str(signature))
         self._remember_sniper_book()
+        recent = data.get("scanner_recent") or {}
+        if isinstance(recent, dict):
+            for mint, stamp in recent.items():
+                try:
+                    self.sniper.scanner_recent[str(mint)] = datetime.fromisoformat(str(stamp))
+                except ValueError:
+                    continue
 
     def _remember_sniper_book(self) -> None:
         self._sniper_amounts = {pos.symbol: float(pos.amount) for pos in self.sniper.risk.positions.values()}
@@ -141,6 +156,8 @@ class MemeSniperService:
             text = (trade.reason or "").lower()
             if text in {"sl", "stop", "stop-out", "time"}:
                 reason = "stop-out"
+            elif text in {"2x", "3x"}:
+                reason = text
             else:
                 reason = "rebalance"
             closed = trade.closed_at.isoformat() if trade.closed_at else None
@@ -188,6 +205,9 @@ class MemeSniperService:
             "risk": self.sniper.risk.snapshot(),
             "seen_mints": list(self.discovery.seen)[-3000:],
             "seen_signatures": list(self.wallets.seen_order)[-3000:],
+            "scanner_recent": {
+                mint: stamp.isoformat() for mint, stamp in self.sniper.scanner_recent.items()
+            },
         }
 
     def _persist(self) -> None:
@@ -253,6 +273,7 @@ class MemeSniperService:
             for buy in buys:
                 await self._consider_copy(buy)
 
+        await self._scan_candidates()
         await self._refresh_exits()
         self._persist()
 
@@ -318,6 +339,30 @@ class MemeSniperService:
             self.last_error = str(exc)
             return token
 
+    async def _scan_candidates(self) -> None:
+        if not self.scanner_enabled:
+            return
+        now = time.monotonic()
+        if self._scanner_checked_at and now - self._scanner_checked_at < self.scanner.interval_seconds:
+            return
+        self._scanner_checked_at = now
+        try:
+            result = await self.scanner.poll()
+        except Exception as exc:
+            self.last_error = str(exc)
+            logger.warning("Scanner failed: %s", exc)
+            return
+        self.scanner_candidates = [
+            {"symbol": token.symbol, "address": token.address, "price": token.price}
+            for token in result.candidates
+        ]
+        self.scanner_rejections = result.rejections[-20:]
+        for rejection in self.scanner_rejections:
+            self.sniper.note_rejection(rejection.get("symbol") or "", rejection.get("reason") or "")
+        moment = datetime.now(timezone.utc)
+        for token in result.candidates:
+            self.sniper.open_scanner_trade(token, now=moment)
+
     async def _refresh_exits(self) -> None:
         now = datetime.now(timezone.utc)
         for key, pos in list(self.sniper.risk.positions.items()):
@@ -349,6 +394,11 @@ class MemeSniperService:
             "rpc": self.rpc_description,
             "helius": bool(self.wallets.helius_api_key),
             "rejections": list(self.sniper.rejections),
+            "scanner": {
+                "enabled": self.scanner_enabled,
+                "candidates": list(self.scanner_candidates),
+                "rejections": list(self.scanner_rejections),
+            },
             "copying": [
                 wallet.name
                 for wallet in TRACKED_WALLETS

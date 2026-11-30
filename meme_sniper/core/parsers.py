@@ -125,7 +125,7 @@ def token_info_from_dexscreener(
     window = txns.get("h24") or txns.get("h1") or {}
     if not isinstance(window, dict):
         window = {}
-    return TokenInfo(
+    token = TokenInfo(
         symbol=str(symbol)[:24] or mint[:6],
         address=mint,
         price=price,
@@ -139,6 +139,22 @@ def token_info_from_dexscreener(
         buy_count=int(window.get("buys") or 0),
         sell_count=int(window.get("sells") or 0),
     )
+    volume = best.get("volume") if isinstance(best.get("volume"), dict) else {}
+    change = best.get("priceChange") if isinstance(best.get("priceChange"), dict) else {}
+    token.extra["volume_h1"] = _optional_float(volume.get("h1"))
+    token.extra["volume_h24"] = _optional_float(volume.get("h24"))
+    token.extra["change_h1"] = _optional_float(change.get("h1"))
+    token.extra["change_h24"] = _optional_float(change.get("h24"))
+    return token
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _ui_amount(raw: dict[str, Any]) -> float:
