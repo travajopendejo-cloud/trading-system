@@ -30,7 +30,7 @@ risk:
 
 sources:
   discovery: true                # New tokens from DexScreener, and pump.fun when it answers
-  wallet_copy: true              # Buys by the enabled tracked wallets
+  wallet_copy: false             # Copying stays off. The checked wallets did not pass.
   poll_interval_seconds: 45
   max_token_age_minutes: 180     # Ignore discovery tokens older than this
   max_tokens_per_poll: 3

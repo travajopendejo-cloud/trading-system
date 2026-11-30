@@ -583,6 +583,7 @@ def test_service_paper_trades_safe_tokens_and_ignores_network_loss():
         signature="copy-sig",
     )
     copier = make_service(buys=[buy], lookup=copy_token)
+    copier.copy_enabled = True
     copier.sniper.wallet_copy.wallets[HERMES] = TrackedWallet(
         address=HERMES,
         name="Hermes",

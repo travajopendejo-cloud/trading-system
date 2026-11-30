@@ -20,9 +20,9 @@ risk:
 capital_allocation:
   # Weights for the share left after the meme sniper.
   # The old trend, mean-reversion and breakout bots stay in the repo but at 0.
-  # After the meme sniper's 10%: trend $8,000, swing $1,000.
-  ensemble_trend: 8.0
-  swing: 1.0
+  # Sniper 2% and swing 2% are the small leftover books. The trend bot gets the rest.
+  ensemble_trend: 96.0
+  swing: 2.0
   trend_bot: 0
   mean_reversion_bot: 0
   breakout_bot: 0
@@ -75,9 +75,9 @@ bots:
 
 # Paper-only Solana meme sniper.
 # portfolio_share is this bot's slice of the whole paper account.
-# 0.10 means 10%. The smallest allowed share is 0.10 and the largest is 0.30.
+# 0.02 means 2%. The smallest allowed share is 0.02 and the largest is 0.30.
 # Set MEME_SNIPER_ENABLED=false to turn the sniper off.
 meme_sniper:
   enabled: true
   config_file: meme_sniper/config.yaml
-  portfolio_share: 0.10
+  portfolio_share: 0.02
