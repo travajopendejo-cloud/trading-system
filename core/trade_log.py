@@ -192,6 +192,81 @@ def events_for_weight_change(
     ]
 
 
+def net_logged_amount(events: list[dict], bot: str, symbol: str, side: str) -> float:
+    """Coins still open in the log: opens and adds, minus reduces and closes."""
+    total = 0.0
+    for event in events:
+        if event.get("bot") != bot or event.get("symbol") != symbol or event.get("side") != side:
+            continue
+        amount = abs(float(event.get("amount") or 0))
+        action = event.get("action")
+        if action in ("open", "increase"):
+            total += amount
+        elif action in ("reduce", "close"):
+            total -= amount
+    return total
+
+
+def later_resize_date(orders: list[dict] | None, symbol: str, events: list[dict], bot: str, side: str) -> str | None:
+    """A fill date after the first log line, when one exists."""
+    first = None
+    for event in events:
+        if event.get("bot") != bot or event.get("symbol") != symbol or event.get("side") != side:
+            continue
+        day = str(event.get("recorded_at") or "")[:10]
+        if len(day) == 10 and day[4] == "-" and (first is None or day < first):
+            first = day
+    latest = None
+    for order in orders or []:
+        if order.get("symbol") != symbol:
+            continue
+        day = str(order.get("date") or "")
+        if len(day) != 10 or day[4] != "-":
+            continue
+        if first is not None and day <= first:
+            continue
+        if latest is None or day > latest:
+            latest = day
+    return latest
+
+
+def reconcile_size_event(position: dict, events: list[dict]) -> dict | None:
+    """One increase or reduce when the log's coins do not match the open position.
+
+    The key is the target size, so writing the same gap again is a no-op.
+    A position with no log line is left for the open backfill.
+    """
+    bot = str(position.get("bot") or "")
+    symbol = str(position.get("symbol") or "")
+    side = str(position.get("side") or "long")
+    target = float(position.get("amount") or 0)
+    price = float(position.get("entry_price") or position.get("mark_price") or 0)
+    if not bot or not symbol or target <= 0 or price <= 0:
+        return None
+    net = net_logged_amount(events, bot, symbol, side)
+    if abs(net) <= 1e-12:
+        return None
+    diff = target - net
+    base = max(target, abs(net))
+    if abs(diff) < base * RESIZE_FRACTION:
+        return None
+    known = position.get("resized_at")
+    return _event(
+        bot=bot,
+        symbol=symbol,
+        side=side,
+        action="increase" if diff > 0 else "reduce",
+        amount=abs(diff),
+        price=price,
+        reason="rebalance" if known else "backfill",
+        decision_date=str(known or ""),
+        realized_pnl=None,
+        backfilled=not bool(known),
+        event_key=f"reconcile|{bot}|{symbol}|{side}|{target:.8f}",
+        recorded_at=_stamp(str(known)) if known else None,
+    )
+
+
 def backfill_open_event(
     *,
     bot: str,

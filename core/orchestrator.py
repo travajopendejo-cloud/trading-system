@@ -22,7 +22,7 @@ from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
 from core.live_prices import latest_price
 from core.positions import coin_position, entry_from_orders, unrealized_pnl
-from core.trade_log import backfill_open_event, with_summary
+from core.trade_log import backfill_open_event, later_resize_date, reconcile_size_event, with_summary
 from core.performance import calendar_pnl, summarize
 from core.portfolio_guard import PortfolioGuard
 from core.state_store import StateStore
@@ -336,7 +336,61 @@ class Orchestrator:
 
     def trade_log(self, limit: int | None = None) -> list[dict]:
         self._backfill_trade_log()
+        self._reconcile_trade_log()
         return [with_summary(row) for row in self.store.trade_events(limit=limit)]
+
+    def _reconcile_trade_log(self) -> None:
+        """Insert one increase or reduce when the open coin count and the log disagree."""
+        try:
+            logged = self.store.trade_events()
+        except Exception:
+            return
+        extra = []
+        for pos in self._reported_positions():
+            bot = self.bots.get(pos["bot"])
+            orders = getattr(bot, "paper_orders", []) if bot is not None else []
+            item = dict(pos)
+            item["resized_at"] = later_resize_date(orders, pos["symbol"], logged, pos["bot"], pos.get("side") or "long")
+            event = reconcile_size_event(item, logged)
+            if event:
+                extra.append(event)
+                logged.append(event)
+        if extra:
+            self.store.append_trade_events(extra)
+
+    def _reported_positions(self) -> list[dict]:
+        """The same coin amounts the status page shows."""
+        rows = []
+        for name, bot in self.bots.items():
+            bot_equity = float(getattr(bot, "allocated_equity", 0) or getattr(bot, "equity", 0) or 0)
+            marks = getattr(bot, "last_prices", {}) or {}
+            for symbol, weight in (getattr(bot, "weights", {}) or {}).items():
+                if abs(weight) <= 1e-9 or bot_equity <= 0:
+                    continue
+                fallback = marks.get(symbol)
+                mark = latest_price(symbol, fallback)
+                if not mark or mark <= 0:
+                    continue
+                entry = (getattr(bot, "entry_prices", {}) or {}).get(symbol)
+                if not entry:
+                    entry = entry_from_orders(getattr(bot, "paper_orders", []) or [], symbol)
+                basis = entry or mark
+                sized = coin_position(weight, bot_equity, basis)
+                rows.append({
+                    "bot": name,
+                    "symbol": symbol,
+                    "side": "long" if weight > 0 else "short",
+                    "amount": round(abs(sized["amount"]), 8),
+                    "entry_price": basis,
+                    "mark_price": mark,
+                })
+        service = getattr(self, "meme_sniper", None)
+        if service is not None:
+            try:
+                rows.extend(service.dashboard_positions())
+            except Exception as exc:
+                logger.warning("meme_sniper_reconcile_failed", error=str(exc))
+        return rows
 
     def get_trade_log(self) -> dict:
         return {"trades": self.trade_log(limit=None)}

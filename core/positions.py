@@ -8,6 +8,14 @@ weight times equity divided by price.
 from __future__ import annotations
 
 
+def book_equity(allocated_equity: float, saved_equity: float) -> float:
+    """Coin size uses the current allocation. A saved bankroll can be the old book."""
+    allocated = float(allocated_equity or 0)
+    if allocated > 0:
+        return allocated
+    return float(saved_equity or 0)
+
+
 def coin_position(weight: float, equity: float, price: float) -> dict:
     """Signed coin amount and absolute notional for one weight."""
     if price <= 0 or equity <= 0 or abs(weight) < 1e-12:
