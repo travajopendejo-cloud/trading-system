@@ -34,9 +34,29 @@ class PortfolioGuard:
         self.bot_peak = {key: float(value) for key, value in (data.get("bot_peak") or {}).items()}
         self.paused_bots = set(data.get("paused_bots") or [])
 
+    def note_account(self, account_equity: float, realized_pnl: float = 0.0) -> None:
+        """Set the brake from the whole account, not from one bot's slice.
+
+        A flat account cannot be "down 87%". That reading was an $8,000 bot
+        peak compared with a $1,000 bot slice. A real loss keeps the old peak.
+        """
+        account = float(account_equity)
+        if account <= 0:
+            return
+        flat = abs(float(realized_pnl)) < 1.0
+        stored_other_book = self.equity > 0 and abs(self.equity - account) / account > 0.2
+        if self.peak <= 0 or account >= self.peak or (flat and stored_other_book):
+            self.peak = account
+        self.equity = account
+
     def update_portfolio(self, equity: float) -> None:
-        self.equity = float(equity)
-        self.peak = max(self.peak, self.equity)
+        """Record the whole-account equity. Do not pass one bot's slice."""
+        account = float(equity)
+        if account <= 0:
+            return
+        if self.peak < account:
+            self.peak = account
+        self.equity = account
 
     def update_bot(self, name: str, equity: float) -> None:
         value = float(equity)

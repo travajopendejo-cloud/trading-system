@@ -28,9 +28,8 @@ from meme_sniper.core.settings import (
     solana_rpc_url,
 )
 from meme_sniper.core.sniper import MemeSniper
-from meme_sniper.core.wallet_copy import TRACKED_WALLETS, CopySignal, WalletCopyManager
+from meme_sniper.core.wallet_copy import TRACKED_WALLETS, CopySignal, TrackedWallet, WalletCopyManager
 from meme_sniper.core.wallet_monitor import WalletMonitor
-from meme_sniper.core.wallet_copy import TrackedWallet
 
 
 MINT = "Hyqxt1vPTpCmgWpSeYygyuRL25b5CBVuqWGAHpyYpump"
@@ -186,8 +185,8 @@ def rpc_tx(wallet, signer, deltas, err=None, signature="sig"):
 def test_tracked_wallets_match_on_chain_review():
     enabled = {wallet.name for wallet in TRACKED_WALLETS if wallet.enabled}
     disabled = {wallet.name for wallet in TRACKED_WALLETS if not wallet.enabled}
-    assert enabled == {"Cented", "Decu", "Hermes"}
-    assert disabled == {"Naseem", "Dingaling"}
+    assert enabled == set()
+    assert disabled == {"Cented", "Decu", "Hermes", "Naseem", "Dingaling"}
     for wallet in TRACKED_WALLETS:
         assert looks_like_mint(wallet.address)
         assert wallet.notes
@@ -197,7 +196,8 @@ def test_tracked_wallets_match_on_chain_review():
     assert all(wallet.copy_allowed is False for wallet in TRACKED_WALLETS)
     manager = WalletCopyManager()
     assert NASEEM not in manager.wallets
-    assert HERMES in manager.wallets
+    assert HERMES not in manager.wallets
+    assert manager.should_copy(HERMES, MINT, "T", 1, 80) is None
 
 
 def test_filters_block_unsafe_tokens_and_allow_checked_ones():
@@ -331,22 +331,30 @@ def test_copy_uses_filters_and_ignores_disabled_wallets():
     sniper.executor.buy = counting_buy
     bad = CopySignal("Naseem", NASEEM, MINT, "TEST", 1, 10)
     assert sniper.handle_copy_signal(bad, safe_token()) is None
+    refused = CopySignal("Hermes", HERMES, MINT, "TESTCOIN", 1, 10)
+    assert sniper.handle_copy_signal(refused, safe_token()) is None
+    verified = TrackedWallet(
+        address="VerifiedPaperWallet111111111111111111111",
+        name="Verified",
+        enabled=True,
+        checks_out=True,
+        copy_allowed=True,
+        avg_hold_minutes=45,
+    )
+    sniper.wallet_copy.wallets[verified.address] = verified
     unsafe = safe_token(mint_revoked=False)
-    good_signal = CopySignal("Hermes", HERMES, MINT, "TESTCOIN", 1, 10)
+    good_signal = CopySignal("Verified", verified.address, MINT, "TESTCOIN", 1, 10)
     assert sniper.handle_copy_signal(good_signal, unsafe) is None
     assert buys == []
     opened = sniper.handle_copy_signal(good_signal, safe_token())
     assert opened is not None
-    assert opened.source == "copy:Hermes"
+    assert opened.source == "copy:Verified"
     assert len(buys) == 1
 
     manager = sniper.wallet_copy
     assert manager.should_copy("not-a-wallet", MINT, "T", 1, 100) is None
-    assert manager.should_copy(HERMES, MINT, "T", 1, 10) is None
     assert manager.should_copy(HERMES, MINT, "T", 1, 80) is None
-    manager.wallets[HERMES].copy_allowed = True
-    manager.wallets[HERMES].avg_hold_minutes = 45
-    signal = manager.should_copy(HERMES, MINT, "T", 1, 80)
+    signal = manager.should_copy(verified.address, MINT, "T", 1, 80)
     assert signal is not None
     assert signal.amount_usd <= 10
 
@@ -575,8 +583,14 @@ def test_service_paper_trades_safe_tokens_and_ignores_network_loss():
         signature="copy-sig",
     )
     copier = make_service(buys=[buy], lookup=copy_token)
-    copier.sniper.wallet_copy.wallets[HERMES].copy_allowed = True
-    copier.sniper.wallet_copy.wallets[HERMES].avg_hold_minutes = 45
+    copier.sniper.wallet_copy.wallets[HERMES] = TrackedWallet(
+        address=HERMES,
+        name="Hermes",
+        enabled=True,
+        checks_out=True,
+        copy_allowed=True,
+        avg_hold_minutes=45,
+    )
     asyncio.run(copier.cycle())
     copied = copier.sniper.risk.positions[MINT]
     assert copied.source == "copy:Hermes"
@@ -627,7 +641,10 @@ def test_dashboard_status_includes_sniper_history_and_stays_importable():
 
     orchestrator = Orchestrator(config)
     status = orchestrator.get_status()
-    assert "Cented" in status["sniper"]["tracked_wallets"]
+    assert status["sniper"]["tracked_wallets"] == []
+    assert "Cented" in status["sniper"]["disabled_wallets"]
+    assert "Decu" in status["sniper"]["disabled_wallets"]
+    assert "Hermes" in status["sniper"]["disabled_wallets"]
     assert "Naseem" in status["sniper"]["disabled_wallets"]
     assert "Dingaling" in status["sniper"]["disabled_wallets"]
     assert status["sniper"]["mode"] == "paper"

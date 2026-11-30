@@ -243,13 +243,13 @@ class Orchestrator:
                 })
         for name, bot in self.bots.items():
             for symbol, weight in (getattr(bot, "weights", {}) or {}).items():
-                if weight <= 0:
+                if abs(weight) <= 1e-9:
                     continue
                 positions.append({
                     "bot": name,
                     "symbol": symbol,
-                    "side": "long",
-                    "amount": round(weight, 4),
+                    "side": "long" if weight > 0 else "short",
+                    "amount": round(abs(weight), 4),
                     "entry_price": (getattr(bot, "last_prices", {}) or {}).get(symbol),
                 })
 
@@ -279,12 +279,13 @@ class Orchestrator:
         closed_trades.sort(key=lambda row: row.get("closed_at") or "", reverse=True)
         closed_trades = closed_trades[:15]
 
+        self._sync_guard()
         equity = self.risk.equity if self.risk else self.initial_equity
         daily_pnl = self.risk.daily_pnl if self.risk else 0.0
         drawdown = self.risk.current_drawdown_pct if self.risk else 0.0
 
         return {
-            "mode": self.settings.trading_mode,
+            "mode": self._reported_mode(),
             "equity": equity,
             "initial_equity": self.initial_equity,
             "daily_pnl": daily_pnl,
@@ -301,6 +302,18 @@ class Orchestrator:
             "storage_mode": self.store.mode if self.store.mode != "sqlite" else "database",
             "last_heartbeat": self.store.last_heartbeat(),
         }
+
+    def _reported_mode(self) -> str:
+        """mock and demo still paper-trade. The badge should not say MOCK."""
+        raw = (self.settings.trading_mode or "paper").lower()
+        if raw in ("", "paper", "mock", "demo"):
+            return "paper"
+        return raw
+
+    def _sync_guard(self) -> None:
+        equity = self.risk.equity if self.risk else self.initial_equity
+        realized = float(equity) - float(self.initial_equity)
+        self.guard.note_account(equity, realized)
 
     def _sniper_settings(self) -> tuple[bool, float]:
         from meme_sniper.core.settings import meme_sniper_enabled
@@ -387,6 +400,7 @@ class Orchestrator:
         from backtest.harness import load_report
 
         backtests = load_report() or {}
+        self._sync_guard()
         return {
             "mode": "paper",
             "portfolio": portfolio,
