@@ -15,6 +15,7 @@ DISPLAY_NAMES = {
     "breakout_bot": "Breakout",
     "ensemble_trend": "Ensemble trend",
     "swing": "Swing",
+    "hyperliquid": "Hyperliquid",
     "meme_sniper": "Meme sniper",
 }
 

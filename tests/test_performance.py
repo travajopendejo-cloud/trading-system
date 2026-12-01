@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
+import pytest
 
 from bots.base_bot import trail_stop
 from core.allocation import clamp_sniper_share, portfolio_allocations, scale_sniper_config
@@ -142,8 +143,9 @@ def test_dashboard_reads_real_allocation_and_closed_trades():
     by_name = {row["key"]: row for row in status["allocation"]}
     assert by_name["meme_sniper"]["pct"] == 2.0
     assert by_name["meme_sniper"]["usd"] == 200
-    assert by_name["ensemble_trend"]["usd"] == 9600
-    assert by_name["swing"]["usd"] == 200
+    assert by_name["ensemble_trend"]["usd"] == pytest.approx(8600)
+    assert by_name["hyperliquid"]["usd"] == pytest.approx(1000)
+    assert by_name["swing"]["usd"] == pytest.approx(200)
 
     orchestrator.risk.closed_trades.append(
         _trade("ensemble_trend", "BTC/USDT", 25)

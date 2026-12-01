@@ -21,6 +21,7 @@ from bots.ensemble_trend_bot import EnsembleTrendBot
 from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
 from core.live_prices import latest_price
+from core.hyperliquid_desk import HyperliquidDesk
 from core.positions import coin_position, entry_from_orders, unrealized_pnl
 from core.trade_log import backfill_open_event, later_resize_date, reconcile_size_event, with_summary
 from core.performance import calendar_pnl, summarize
@@ -86,6 +87,8 @@ class Orchestrator:
         self.meme_sniper = None
         self.guard = PortfolioGuard()
         self.store = StateStore.local()
+        self.hyperliquid = HyperliquidDesk(lambda: self.store, self.guard)
+        self._hyperliquid_task: asyncio.Task | None = None
 
     async def start(self) -> None:
         logger.info("orchestrator_starting")
@@ -205,12 +208,16 @@ class Orchestrator:
         )
 
         self._monitor_task = asyncio.create_task(self._monitor_loop())
+        self.hyperliquid.load()
+        self._hyperliquid_task = asyncio.create_task(self._run_hyperliquid())
         logger.info("orchestrator_started", bots=list(self.bots.keys()), dashboard="http://localhost:8080")
 
     async def stop(self) -> None:
         logger.info("orchestrator_stopping")
         if self._monitor_task:
             self._monitor_task.cancel()
+        if self._hyperliquid_task:
+            self._hyperliquid_task.cancel()
         if self.dashboard:
             self.dashboard.stop()
         for bot in self.bots.values():
@@ -220,6 +227,15 @@ class Orchestrator:
         if self.exchange:
             await self.exchange.close()
         logger.info("orchestrator_stopped")
+
+    async def _run_hyperliquid(self) -> None:
+        """Public-price paper loop. A failed request does not stop the other bots."""
+        while True:
+            try:
+                await asyncio.to_thread(self.hyperliquid.refresh_from_public)
+            except Exception as exc:
+                logger.warning("hyperliquid_desk_failed", error=str(exc))
+            await asyncio.sleep(60)
 
     def get_status(self) -> dict[str, Any]:
         """Return current system status for the dashboard API."""
@@ -303,12 +319,15 @@ class Orchestrator:
         closed = 0.0
         if self.risk is not None:
             closed = sum(float(trade.pnl) for trade in self.risk.closed_trades)
+        for row in self.hyperliquid.status().get("positions") or []:
+            positions.append(row)
         sniper_pnl = 0.0
         if service is not None:
             sniper_risk = getattr(getattr(service, "sniper", None), "risk", None)
             if sniper_risk is not None:
                 sniper_pnl = float(sniper_risk.capital) - float(sniper_risk.initial_capital)
-        marked_equity = self.initial_equity + closed + sniper_pnl + unrealized
+        desk_pnl = self.hyperliquid.mark_equity() - self.hyperliquid.initial
+        marked_equity = self.initial_equity + closed + sniper_pnl + unrealized + desk_pnl
         self._sync_guard(marked_equity)
         equity = marked_equity
         daily_pnl = self._daily_pnl(marked_equity)
@@ -327,6 +346,7 @@ class Orchestrator:
             "closed_trades": closed_trades,
             "halted": self.risk.halted if self.risk else False,
             "sniper": self._sniper_status(),
+            "hyperliquid": self.hyperliquid.status(),
             "allocation": self._allocation_for_status(),
             "risk_guard": self.guard.status(),
             "calendar": self._calendar(),
