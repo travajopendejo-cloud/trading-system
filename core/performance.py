@@ -388,7 +388,7 @@ PERFORMANCE_HTML = r"""<!DOCTYPE html>
           <h2>How the money is split</h2>
           <p class="hint">${data.note || ''}</p>
           <div class="split">${pills}</div>
-          <p class="hint" style="margin-top:12px">To change the meme sniper's share, edit <code>portfolio_share</code> in <code>config/global.yaml</code>. Use 0.02 to 0.30 (2% to 30%). It is 0.02 right now. The trend bot gets $9,600. The swing bot and the meme sniper each get $200. Wallet copying is off. Then restart the app.</p>
+          <p class="hint" style="margin-top:12px">To change the meme sniper's share, edit <code>portfolio_share</code> in <code>config/global.yaml</code>. Use 0.02 to 0.30 (2% to 30%). It is 0.02 right now. The trend bot gets $8,600. The Hyperliquid paper desk gets $1,000. The swing bot and the meme sniper each get $200. Wallet copying is off. Then restart the app.</p>
         </section>
         <h2 class="section-title">Paper versus backtest</h2>
         ${realityBlock(data.reality_check)}

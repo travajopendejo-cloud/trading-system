@@ -1,0 +1,465 @@
+"""Hyperliquid perps paper desk. Public prices only. No keys and no live orders.
+
+The desk has its own $1,000. Leverage stays at or below 10x. A stop is sized so
+a hit loses at most 1.5% of the desk. Meme bots are not part of this.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
+
+INFO_URL = "https://api.hyperliquid.xyz/info"
+COINS = ("BTC", "ETH", "SOL", "HYPE")
+DESK_CAPITAL = 1000.0
+MAX_LEVERAGE = 10.0
+RISK_FRACTION = 0.015
+TAKER_FEE = 0.00045
+MAINTENANCE = 0.01
+TREND_LOOKBACK = 20
+REVERT_LOOKBACK = 20
+TREND_STOP = 0.04
+REVERT_STOP = 0.03
+
+
+def post_info(body: dict, timeout: float = 8.0) -> Any:
+    request = urllib.request.Request(
+        INFO_URL,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "trading-system"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode())
+
+
+def parse_contexts(payload: Any) -> dict[str, dict[str, float]]:
+    """Mid price and hourly funding for the four coins. Missing coins are omitted."""
+    if not isinstance(payload, list) or len(payload) < 2:
+        return {}
+    meta = payload[0] if isinstance(payload[0], dict) else {}
+    universe = meta.get("universe") or []
+    ctxs = payload[1] if isinstance(payload[1], list) else []
+    found: dict[str, dict[str, float]] = {}
+    for item, ctx in zip(universe, ctxs):
+        if not isinstance(item, dict) or not isinstance(ctx, dict):
+            continue
+        name = str(item.get("name") or "")
+        if name not in COINS:
+            continue
+        try:
+            mid = float(ctx.get("midPx") or ctx.get("markPx") or 0)
+            funding = float(ctx.get("funding") or 0)
+        except (TypeError, ValueError):
+            continue
+        if mid > 0:
+            found[name] = {"mid": mid, "funding": funding}
+    return found
+
+
+def parse_candles(payload: Any) -> list[dict[str, float]]:
+    rows = []
+    if not isinstance(payload, list):
+        return rows
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        try:
+            rows.append(
+                {
+                    "t": int(row.get("t") or 0),
+                    "h": float(row["h"]),
+                    "l": float(row["l"]),
+                    "c": float(row["c"]),
+                }
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return rows
+
+
+def position_notional(equity: float, stop_pct: float, scale: float = 1.0) -> float:
+    """Dollar size whose stop loses at most 1.5% of equity, and never above 10x."""
+    if equity <= 0 or stop_pct <= 0 or scale <= 0:
+        return 0.0
+    risk_size = (RISK_FRACTION * float(equity)) / float(stop_pct)
+    cap = MAX_LEVERAGE * float(equity) * min(1.0, float(scale))
+    return min(risk_size, cap)
+
+
+def stop_price(entry: float, side: str, stop_pct: float) -> float:
+    if side == "short":
+        return entry * (1.0 + stop_pct)
+    return entry * (1.0 - stop_pct)
+
+
+def liquidation_price(entry: float, side: str, notional: float, equity: float) -> float | None:
+    """Price where the loss leaves only the maintenance margin."""
+    if entry <= 0 or notional <= 0 or equity <= 0:
+        return None
+    buffer = equity / notional - MAINTENANCE
+    if buffer <= 0:
+        return entry
+    if side == "short":
+        return entry * (1.0 + buffer)
+    return entry * (1.0 - buffer)
+
+
+def trend_signal(highs: list[float], lows: list[float], closes: list[float], lookback: int = TREND_LOOKBACK) -> str | None:
+    """Donchian breakout in both directions. No Bitcoin regime filter."""
+    if len(closes) < lookback + 1 or len(highs) < lookback + 1 or len(lows) < lookback + 1:
+        return None
+    prior_high = max(highs[-(lookback + 1) : -1])
+    prior_low = min(lows[-(lookback + 1) : -1])
+    last = closes[-1]
+    if last > prior_high:
+        return "long"
+    if last < prior_low:
+        return "short"
+    return None
+
+
+def mean_reversion_signal(closes: list[float], lookback: int = REVERT_LOOKBACK) -> str | None:
+    if len(closes) < lookback:
+        return None
+    window = closes[-lookback:]
+    mean = sum(window) / lookback
+    var = sum((price - mean) ** 2 for price in window) / lookback
+    std = var ** 0.5
+    if std <= 0:
+        return None
+    zscore = (closes[-1] - mean) / std
+    if zscore <= -1:
+        return "long"
+    if zscore >= 1:
+        return "short"
+    return None
+
+
+def choose_signal(highs: list[float], lows: list[float], closes: list[float]) -> tuple[str | None, str | None]:
+    """Trend first, in either direction. Mean reversion only when trend is flat."""
+    trend = trend_signal(highs, lows, closes)
+    if trend:
+        return trend, "trend"
+    revert = mean_reversion_signal(closes)
+    if revert:
+        return revert, "mean_reversion"
+    return None, None
+
+
+def _unrealized(position: dict, mark: float) -> float:
+    entry = float(position["entry"])
+    notional = float(position["notional"])
+    if entry <= 0 or mark <= 0:
+        return 0.0
+    move = (mark - entry) / entry
+    if position["side"] == "short":
+        move = -move
+    return notional * move
+
+
+class HyperliquidDesk:
+    def __init__(self, store_getter: Callable[[], Any] | None = None, guard: Any = None) -> None:
+        self.store_getter = store_getter
+        self.guard = guard
+        self.initial = DESK_CAPITAL
+        self.cash = DESK_CAPITAL
+        self.positions: dict[str, dict] = {}
+        self.long_realized = 0.0
+        self.short_realized = 0.0
+        self.candles: dict[str, list[dict]] = {}
+        self.last_quotes: dict[str, dict] = {}
+        self._loaded = False
+        self._last_candle_pull: datetime | None = None
+
+    def mark_equity(self, quotes: dict[str, dict] | None = None) -> float:
+        marks = self.last_quotes if quotes is None else quotes
+        unrealized = 0.0
+        for coin, position in self.positions.items():
+            mark = (marks.get(coin) or {}).get("mid")
+            if mark:
+                unrealized += _unrealized(position, float(mark))
+        return self.cash + unrealized
+
+    def side_pnl(self, quotes: dict[str, dict]) -> tuple[float, float]:
+        long_pnl = self.long_realized
+        short_pnl = self.short_realized
+        for coin, position in self.positions.items():
+            mark = (quotes.get(coin) or {}).get("mid")
+            if not mark:
+                continue
+            gain = _unrealized(position, float(mark))
+            if position["side"] == "short":
+                short_pnl += gain
+            else:
+                long_pnl += gain
+        return long_pnl, short_pnl
+
+    def on_market(self, quotes: dict[str, dict], candles: dict[str, list[dict]] | None, now: datetime) -> None:
+        """Apply funding, stops, liquidations, then new paper signals. Network-free."""
+        self.last_quotes = quotes
+        scale = 1.0
+        if self.guard is not None:
+            scale = float(self.guard.exposure_scale("hyperliquid"))
+        self._apply_funding(quotes, now)
+        self._exit_risk(quotes, now)
+        self._sync_guard(quotes)
+        if self.guard is not None and self.guard.exposure_scale("hyperliquid") == 0:
+            self._flatten(quotes, now, "paused")
+        elif scale > 0 and candles:
+            self._open_signals(quotes, candles, scale, now)
+        self._sync_guard(quotes)
+        self._persist()
+
+    def refresh_from_public(self, now: datetime | None = None) -> None:
+        moment = now or datetime.now(timezone.utc)
+        try:
+            quotes = parse_contexts(post_info({"type": "metaAndAssetCtxs"}))
+        except Exception as exc:
+            logger.info("Hyperliquid prices unavailable: %s", exc)
+            return
+        candles = self.candles
+        if self._last_candle_pull is None or (moment - self._last_candle_pull).total_seconds() >= 3600:
+            fetched: dict[str, list[dict]] = {}
+            start = int(moment.timestamp() * 1000) - 240 * 3600 * 1000
+            end = int(moment.timestamp() * 1000)
+            for coin in COINS:
+                try:
+                    payload = post_info(
+                        {
+                            "type": "candleSnapshot",
+                            "req": {"coin": coin, "interval": "1h", "startTime": start, "endTime": end},
+                        }
+                    )
+                    fetched[coin] = parse_candles(payload)
+                except Exception as exc:
+                    logger.info("Hyperliquid candles unavailable for %s: %s", coin, exc)
+            if fetched:
+                self.candles = fetched
+                candles = fetched
+                self._last_candle_pull = moment
+        self.on_market(quotes, candles, moment)
+
+    def status(self, quotes: dict[str, dict] | None = None) -> dict[str, Any]:
+        marks = quotes or {}
+        long_pnl, short_pnl = self.side_pnl(marks)
+        equity = self.mark_equity(marks)
+        paused = False
+        if self.guard is not None:
+            paused = "hyperliquid" in self.guard.paused_bots
+        rows = []
+        for coin, position in self.positions.items():
+            mark = (marks.get(coin) or {}).get("mid") or position["entry"]
+            rows.append(
+                {
+                    "bot": "hyperliquid",
+                    "symbol": coin,
+                    "side": position["side"],
+                    "amount": round(position["notional"] / position["entry"], 8),
+                    "notional": round(position["notional"], 2),
+                    "entry_price": position["entry"],
+                    "mark_price": mark,
+                    "leverage": round(position["leverage"], 2),
+                    "stop": position["stop"],
+                    "signal": position["signal"],
+                }
+            )
+        return {
+            "label": "Paper forward test",
+            "equity": round(equity, 2),
+            "initial": self.initial,
+            "long_pnl": round(long_pnl, 2),
+            "short_pnl": round(short_pnl, 2),
+            "paused": paused,
+            "max_leverage": MAX_LEVERAGE,
+            "positions": rows,
+        }
+
+    def _book(self, coin: str, position: dict, amount: float) -> None:
+        if position["side"] == "short":
+            self.short_realized += amount
+        else:
+            self.long_realized += amount
+        self.cash += amount
+
+    def _apply_funding(self, quotes: dict[str, dict], now: datetime) -> None:
+        for coin, position in list(self.positions.items()):
+            quote = quotes.get(coin) or {}
+            rate = float(quote.get("funding") or 0)
+            previous = position.get("funded_at") or position["opened_at"]
+            hours = int((now - previous).total_seconds() // 3600)
+            if hours <= 0:
+                continue
+            payment = position["notional"] * rate * hours
+            if position["side"] == "short":
+                payment = -payment
+            self._book(coin, position, -payment)
+            position["funded_at"] = previous + _hours(hours)
+
+    def _exit_risk(self, quotes: dict[str, dict], now: datetime) -> None:
+        equity = max(self.mark_equity(quotes), 1.0)
+        for coin, position in list(self.positions.items()):
+            mark = (quotes.get(coin) or {}).get("mid")
+            if not mark:
+                continue
+            mark = float(mark)
+            liq = liquidation_price(position["entry"], position["side"], position["notional"], equity)
+            if liq is not None and _crossed(position["side"], mark, liq):
+                self._close(coin, liq, now, "liquidation")
+                continue
+            if _crossed(position["side"], mark, position["stop"]):
+                exit_price = mark if _worse(position["side"], mark, position["stop"]) else position["stop"]
+                self._close(coin, exit_price, now, "stop")
+
+    def _flatten(self, quotes: dict[str, dict], now: datetime, reason: str) -> None:
+        for coin, position in list(self.positions.items()):
+            mark = (quotes.get(coin) or {}).get("mid") or position["entry"]
+            self._close(coin, float(mark), now, reason)
+
+    def _open_signals(self, quotes: dict[str, dict], candles: dict[str, list[dict]], scale: float, now: datetime) -> None:
+        equity = self.mark_equity(quotes)
+        for coin in COINS:
+            if coin in self.positions:
+                continue
+            bars = candles.get(coin) or []
+            if len(bars) < TREND_LOOKBACK + 1:
+                continue
+            side, signal = choose_signal(
+                [bar["h"] for bar in bars],
+                [bar["l"] for bar in bars],
+                [bar["c"] for bar in bars],
+            )
+            mark = (quotes.get(coin) or {}).get("mid")
+            if side is None or signal is None or not mark:
+                continue
+            stop_pct = TREND_STOP if signal == "trend" else REVERT_STOP
+            notional = position_notional(equity, stop_pct, scale)
+            if notional <= 0:
+                continue
+            entry = float(mark)
+            fee = notional * TAKER_FEE
+            self._book(coin, {"side": side}, -fee)
+            self.positions[coin] = {
+                "side": side,
+                "signal": signal,
+                "entry": entry,
+                "notional": notional,
+                "stop": stop_price(entry, side, stop_pct),
+                "stop_pct": stop_pct,
+                "leverage": notional / equity if equity > 0 else 0.0,
+                "opened_at": now,
+                "funded_at": now,
+            }
+            self._log(coin, self.positions[coin], "open", entry, None, now)
+
+    def _close(self, coin: str, price: float, now: datetime, reason: str) -> None:
+        position = self.positions.get(coin)
+        if position is None:
+            return
+        gain = _unrealized(position, price) - position["notional"] * TAKER_FEE
+        self._book(coin, position, gain)
+        self._log(coin, position, "close", price, gain, now, reason)
+        self.positions.pop(coin, None)
+
+    def _sync_guard(self, quotes: dict[str, dict]) -> None:
+        if self.guard is not None:
+            self.guard.update_bot("hyperliquid", self.mark_equity(quotes))
+
+    def _log(self, coin: str, position: dict, action: str, price: float, pnl: float | None, now: datetime, reason: str = "") -> None:
+        store = self.store_getter() if self.store_getter else None
+        if store is None:
+            return
+        stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        label = reason or position.get("signal") or "hyperliquid"
+        store.append_trade_events(
+            [
+                {
+                    "event_key": f"hyperliquid|{coin}|{action}|{stamp}|{position.get('signal')}",
+                    "recorded_at": stamp,
+                    "bot": "hyperliquid",
+                    "symbol": coin,
+                    "side": position["side"],
+                    "action": action,
+                    "amount": round(position["notional"] / position["entry"], 8) if position.get("entry") else 0.0,
+                    "price": round(price, 8),
+                    "notional_usd": round(position["notional"], 2),
+                    "realized_pnl": None if pnl is None else round(pnl, 4),
+                    "reason": label,
+                    "backfilled": False,
+                }
+            ]
+        )
+
+    def _persist(self) -> None:
+        store = self.store_getter() if self.store_getter else None
+        if store is None:
+            return
+        rows = []
+        for coin, position in self.positions.items():
+            saved = dict(position)
+            saved["coin"] = coin
+            saved["opened_at"] = position["opened_at"].isoformat()
+            saved["funded_at"] = position["funded_at"].isoformat()
+            rows.append(saved)
+        store.save_blob(
+            "hyperliquid_desk",
+            {
+                "cash": self.cash,
+                "long_realized": self.long_realized,
+                "short_realized": self.short_realized,
+                "positions": rows,
+            },
+        )
+
+    def load(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        store = self.store_getter() if self.store_getter else None
+        if store is None:
+            return
+        saved = store.load_blob("hyperliquid_desk")
+        if not isinstance(saved, dict):
+            return
+        self.cash = float(saved.get("cash", self.cash))
+        self.long_realized = float(saved.get("long_realized", 0))
+        self.short_realized = float(saved.get("short_realized", 0))
+        self.positions = {}
+        for row in saved.get("positions") or []:
+            coin = row.get("coin")
+            if not coin:
+                continue
+            self.positions[coin] = {
+                "side": row["side"],
+                "signal": row.get("signal") or "",
+                "entry": float(row["entry"]),
+                "notional": float(row["notional"]),
+                "stop": float(row["stop"]),
+                "stop_pct": float(row.get("stop_pct") or 0),
+                "leverage": float(row.get("leverage") or 0),
+                "opened_at": datetime.fromisoformat(row["opened_at"]),
+                "funded_at": datetime.fromisoformat(row.get("funded_at") or row["opened_at"]),
+            }
+
+
+def _hours(count: int):
+    from datetime import timedelta
+
+    return timedelta(hours=count)
+
+
+def _crossed(side: str, mark: float, level: float) -> bool:
+    if side == "short":
+        return mark >= level
+    return mark <= level
+
+
+def _worse(side: str, mark: float, level: float) -> bool:
+    """True when the mark is beyond the stop, so the fill is the mark."""
+    if side == "short":
+        return mark > level
+    return mark < level
