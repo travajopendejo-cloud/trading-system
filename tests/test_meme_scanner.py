@@ -150,13 +150,6 @@ def test_scanner_skips_a_rate_limit_and_rejects_a_danger_token():
     }
     http = MapHttp(
         {
-            "token-boosts/top": TemporaryFetchError("HTTP 429"),
-            "token-boosts/latest": [{"chainId": "solana", "tokenAddress": MINT}],
-            "token-profiles": [],
-            "search": {"pairs": []},
-            "geckoterminal": {"data": []},
-            "coingecko": {"coins": []},
-            f"tokens/{MINT}": {"pairs": [pair]},
             "rugcheck": {
                 "mintAuthority": "still-on",
                 "freezeAuthority": None,
@@ -164,6 +157,13 @@ def test_scanner_skips_a_rate_limit_and_rejects_a_danger_token():
                 "risks": [],
                 "topHolders": [{"address": "holder", "pct": 5}],
             },
+            "token-boosts/top": TemporaryFetchError("HTTP 429"),
+            "token-boosts/latest": [{"chainId": "solana", "tokenAddress": MINT}],
+            "token-profiles": [],
+            "search": {"pairs": []},
+            "geckoterminal": {"data": []},
+            "coingecko": {"coins": []},
+            f"tokens/{MINT}": {"pairs": [pair]},
         }
     )
     scanner = MemeScanner(http, {"scanner": {"enabled": True, "max_lookups": 2, "min_age_hours": 0}})
@@ -172,6 +172,46 @@ def test_scanner_skips_a_rate_limit_and_rejects_a_danger_token():
     assert result.candidates == []
     assert result.rejections
     assert "Mint" in result.rejections[0]["reason"]
+
+
+def test_missing_authority_and_timeouts_are_not_fake_rejections():
+    from meme_sniper.core.scanner import INCOMPLETE, MemeScanner
+
+    assert scanner_reject_reason(candidate(mint_revoked=None), rules()) == INCOMPLETE
+
+    class Flaky:
+        def __init__(self):
+            self.calls = []
+
+        async def get_json(self, url):
+            self.calls.append(url)
+            if "tokens/" in url and url.count("tokens/") == 1 and "report" not in url and self.calls.count(url) == 1:
+                raise TemporaryFetchError("HTTP 429")
+            if "search?q=" in url:
+                return {"pairs": [{
+                    "chainId": "solana",
+                    "dexId": "raydium",
+                    "baseToken": {"address": MINT, "symbol": "SAFE"},
+                    "quoteToken": {"address": OTHER, "symbol": "SOL"},
+                    "priceUsd": "2",
+                    "liquidity": {"usd": 200000},
+                    "volume": {"h1": 20000, "h24": 100000},
+                    "priceChange": {"h1": 3, "h24": 10},
+                    "pairCreatedAt": 1_700_000_000_000,
+                }]}
+            if "/report/summary" in url:
+                return {"lpLockedPct": 99, "risks": []}
+            if "/report" in url:
+                raise TemporaryFetchError("timeout")
+            if "token-boosts/top" in url:
+                return [{"chainId": "solana", "tokenAddress": MINT}]
+            return []
+
+    scanner = MemeScanner(Flaky(), {"scanner": {"enabled": True, "max_lookups": 1, "fetch_attempts": 2, "min_age_hours": 0}})
+    result = asyncio.run(scanner.poll())
+    assert result.candidates == []
+    assert result.rejections == []
+    assert all("Market data unavailable" not in row["reason"] for row in result.rejections)
 
 
 def test_scanner_sizes_caps_and_refuses_a_quick_reentry():

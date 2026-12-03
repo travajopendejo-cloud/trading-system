@@ -7,6 +7,7 @@ skip that source and leave the rest of the poll running.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import Any
@@ -20,6 +21,7 @@ from meme_sniper.core.constants import (
     DEXSCREENER_SEARCH_URL,
     DEXSCREENER_TOKEN_URL,
     GECKOTERMINAL_TRENDING_URL,
+    RUGCHECK_REPORT_URL,
     RUGCHECK_SUMMARY_URL,
 )
 from meme_sniper.core.filters import TokenInfo
@@ -27,6 +29,8 @@ from meme_sniper.core.http_client import HttpJson, PermanentFetchError, Temporar
 from meme_sniper.core.parsers import looks_like_mint, token_info_from_dexscreener
 
 logger = logging.getLogger(__name__)
+
+INCOMPLETE = "safety report incomplete"
 
 
 @dataclass
@@ -199,7 +203,13 @@ def _is_lp_or_burn(holder: dict[str, Any]) -> bool:
 
 
 def scanner_reject_reason(token: TokenInfo, rules: dict[str, float]) -> str | None:
-    """None when every hard check and the momentum check pass."""
+    """None when every hard check and the momentum check pass.
+
+    A missing authority is not the same as an authority that is still on.
+    The short RugCheck summary does not include those fields.
+    """
+    if token.mint_revoked is None or token.freeze_revoked is None:
+        return INCOMPLETE
     if token.mint_revoked is not True:
         return "Mint authority is still on, so more tokens can be created"
     if token.freeze_revoked is not True:
@@ -260,6 +270,7 @@ class MemeScanner:
         self.enabled = bool(section.get("enabled", True))
         self.interval_seconds = max(60.0, float(section.get("interval_seconds", 180)))
         self.max_lookups = max(1, int(section.get("max_lookups", 4)))
+        self.fetch_attempts = max(1, int(section.get("fetch_attempts", 3)))
         self.include_eth_base = bool(section.get("include_eth_base", False))
         self.rules = {
             "min_lp_locked_pct": float(section.get("min_lp_locked_pct", 80)),
@@ -280,17 +291,16 @@ class MemeScanner:
             try:
                 token = await self._review(mint)
             except (TemporaryFetchError, PermanentFetchError) as exc:
-                logger.info("Scanner skipped %s: %s", mint[:6], exc)
-                result.rejections.append({"symbol": mint[:6], "address": mint, "reason": "Market data unavailable"})
+                logger.info("Scanner skipped %s after retries: %s", mint[:6], exc)
                 continue
             except Exception as exc:
-                logger.info("Scanner skipped %s: %s", mint[:6], exc)
-                result.rejections.append({"symbol": mint[:6], "address": mint, "reason": "Market data unavailable"})
+                logger.info("Scanner skipped %s after retries: %s", mint[:6], exc)
                 continue
             if token is None:
-                result.rejections.append({"symbol": mint[:6], "address": mint, "reason": "No Solana market"})
                 continue
             reason = scanner_reject_reason(token, self.rules)
+            if reason == INCOMPLETE or reason is None and token.mint_revoked is None:
+                continue
             if reason:
                 result.rejections.append({"symbol": token.symbol, "address": token.address, "reason": reason})
                 continue
@@ -302,9 +312,6 @@ class MemeScanner:
             ("dexscreener boosts", DEXSCREENER_BOOSTS_TOP_URL),
             ("dexscreener latest boosts", DEXSCREENER_BOOSTS_URL),
             ("dexscreener profiles", DEXSCREENER_PROFILES_URL),
-            ("dexscreener search", DEXSCREENER_SEARCH_URL),
-            ("geckoterminal solana", GECKOTERMINAL_TRENDING_URL.format(network="solana")),
-            ("coingecko trending", COINGECKO_TRENDING_URL),
         ]
         if self.include_eth_base:
             sources.extend(
@@ -316,7 +323,7 @@ class MemeScanner:
         found: list[str] = []
         for label, url in sources:
             try:
-                payload = await self.http.get_json(url)
+                payload = await self._get_json(url)
             except (TemporaryFetchError, PermanentFetchError) as exc:
                 logger.info("%s unavailable: %s", label, exc)
                 continue
@@ -334,20 +341,76 @@ class MemeScanner:
                 continue
             seen.add(mint)
             unique.append(mint)
+        if unique:
+            return unique
+        for label, url in (
+            ("dexscreener search", DEXSCREENER_SEARCH_URL),
+            ("geckoterminal solana", GECKOTERMINAL_TRENDING_URL.format(network="solana")),
+            ("coingecko trending", COINGECKO_TRENDING_URL),
+        ):
+            try:
+                payload = await self._get_json(url)
+            except (TemporaryFetchError, PermanentFetchError) as exc:
+                logger.info("%s unavailable: %s", label, exc)
+                continue
+            try:
+                unique.extend(parse_solana_mints(payload))
+            except Exception as exc:
+                logger.info("%s payload ignored: %s", label, exc)
         return unique
 
+    async def _get_json(self, url: str) -> Any:
+        """Retry timeouts and rate limits. DexScreener answers, but not always on the first try."""
+        delay = 0.4
+        last: Exception | None = None
+        for attempt in range(self.fetch_attempts):
+            try:
+                return await self.http.get_json(url)
+            except TemporaryFetchError as exc:
+                last = exc
+                if attempt + 1 == self.fetch_attempts:
+                    break
+                await asyncio.sleep(delay)
+                delay *= 2
+        if last is not None:
+            raise last
+        raise TemporaryFetchError("no response")
+
     async def _review(self, mint: str) -> TokenInfo | None:
-        payload = await self.http.get_json(DEXSCREENER_TOKEN_URL.format(mint=mint))
-        token = token_info_from_dexscreener(payload, mint, max_age_seconds=None)
+        token = await self._market(mint)
         if token is None:
             return None
-        try:
-            summary = await self.http.get_json(RUGCHECK_SUMMARY_URL.format(mint=mint))
-        except (TemporaryFetchError, PermanentFetchError) as exc:
-            token.safety_checked = False
-            token.safety_note = str(exc)
-            token.extra["rug_dangers"] = ["RugCheck unavailable"]
+        report = await self._safety_report(mint)
+        if report is None:
+            token.mint_revoked = None
+            token.freeze_revoked = None
             return token
-        apply_rugcheck(token, summary if isinstance(summary, dict) else {})
+        apply_rugcheck(token, report)
         token.source = "scanner"
         return token
+
+    async def _market(self, mint: str) -> TokenInfo | None:
+        urls = (
+            DEXSCREENER_TOKEN_URL.format(mint=mint),
+            "https://api.dexscreener.com/latest/dex/search?q=" + mint,
+        )
+        for url in urls:
+            try:
+                payload = await self._get_json(url)
+            except (TemporaryFetchError, PermanentFetchError):
+                continue
+            token = token_info_from_dexscreener(payload, mint, max_age_seconds=None)
+            if token is not None and token.price > 0:
+                return token
+        return None
+
+    async def _safety_report(self, mint: str) -> dict | None:
+        """The full report has mint and freeze authority. The summary does not."""
+        for url in (RUGCHECK_REPORT_URL.format(mint=mint), RUGCHECK_SUMMARY_URL.format(mint=mint)):
+            try:
+                payload = await self._get_json(url)
+            except (TemporaryFetchError, PermanentFetchError):
+                continue
+            if isinstance(payload, dict) and ("mintAuthority" in payload or "freezeAuthority" in payload):
+                return payload
+        return None

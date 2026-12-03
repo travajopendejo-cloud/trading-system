@@ -25,6 +25,7 @@ DEXSCREENER_SEARCH_URL = "https://api.dexscreener.com/latest/dex/search?q=solana
 DEXSCREENER_TOKEN_URL = "https://api.dexscreener.com/latest/dex/tokens/{mint}"
 GECKOTERMINAL_TRENDING_URL = "https://api.geckoterminal.com/api/v2/networks/{network}/trending_pools?page=1"
 COINGECKO_TRENDING_URL = "https://api.coingecko.com/api/v3/search/trending"
+RUGCHECK_REPORT_URL = "https://api.rugcheck.xyz/v1/tokens/{mint}/report"
 RUGCHECK_SUMMARY_URL = "https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary"
 JUPITER_QUOTE_URL = "https://api.jup.ag/swap/v1/quote"
 HELIUS_TX_URL = "https://api.helius.xyz/v0/addresses/{address}/transactions"
