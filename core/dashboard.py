@@ -137,6 +137,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <p class="refresh">This is a measurement only. It does not copy with the live wallet switch, and it does not spend the sniper's $200. Each try is $10 from a separate $100 paper bucket. The public Solana RPC is often slow or rate-limited, so a dropped socket falls back to a 3 second poll.</p>
   </div>
 
+  <div class="card" id="desk-results" style="margin-bottom: 16px;">
+    <h2>Hyperliquid desk</h2>
+    <div id="desk-results-body" style="color:var(--muted)">Loading…</div>
+  </div>
+
   <div class="card" id="year-pnl" style="margin-bottom: 20px; overflow-x: auto;">
     <h2 id="year-pnl-title">This year's closed P&amp;L</h2>
     <div id="year-pnl-body" style="color:var(--muted)">Loading…</div>
@@ -289,6 +294,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           });
           const link = feed.mode ? ' Feed: ' + feed.mode + (feed.connected ? ', socket up.' : ', socket down.') : '';
           copyEl.textContent = (lines.join(' ') || 'Paper copy test has not reported yet.') + link;
+        }
+        const deskEl = document.getElementById('desk-results-body');
+        if (deskEl) {
+          const desk = data.hyperliquid || {};
+          const positions = (desk.positions || []).map(row =>
+            row.side + ' ' + row.symbol + ' at ' + Number(row.leverage).toFixed(2) + 'x, stop ' + row.stop
+          ).join('; ');
+          const win = desk.win_rate_pct == null ? 'no closed trades yet' : desk.win_rate_pct + '% of closed trades won';
+          const research = data.research || {};
+          const researchLine = research.ran_at
+            ? ' Last research ' + research.ran_at + (research.current_passed ? ', the live book passed.' : ', the live book did not pass.')
+            : ' Research has not run yet.';
+          deskEl.textContent = 'Paper forward test. Equity $' + Number(desk.equity || 0).toFixed(2)
+            + '. Long P&L $' + Number(desk.long_pnl || 0).toFixed(2)
+            + '. Short P&L $' + Number(desk.short_pnl || 0).toFixed(2)
+            + '. ' + win
+            + '. Fees paid $' + Number(desk.fees_paid || 0).toFixed(2)
+            + '. Funding paid $' + Number(desk.funding_paid || 0).toFixed(2)
+            + '. ' + (positions || 'No open positions.')
+            + researchLine;
         }
         const rejectEl = document.getElementById('sniper-reject-body');
         if (rejectEl) {
