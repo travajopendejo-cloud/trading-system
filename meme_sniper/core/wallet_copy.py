@@ -59,12 +59,13 @@ TRACKED_WALLETS: list[TrackedWallet] = [
         notes=(
             "Checked on Solana on Nov 19, 2026. The account exists, holds about 910 SOL, "
             "and holds dozens of real-size pump.fun tokens. Public pages (Defined.fi, Vybe, "
-            "KolQuest) label this address as Cented. Evening recheck failed: no measurable "
-            "hold time. Disabled. It is not copied."
+            "KolQuest) label this address as Cented. A later recheck could not read "
+            "enough swaps to measure hold time. That is a data gap, not a losing record, "
+            "so the wallet stays on the watch list. It is still not copied."
         ),
         copy_allowed=False,
         max_copy_usd=90.0,
-        enabled=False,
+        enabled=True,
         checks_out=True,
         needs_reverification=True,
     ),
@@ -74,11 +75,13 @@ TRACKED_WALLETS: list[TrackedWallet] = [
         notes=(
             "Checked on Solana on Nov 19, 2026. The account exists, holds about 600 SOL, "
             "and holds nearly 200 real-size pump.fun tokens. Public pages label it as Decu "
-            "(@notdecu). Evening recheck failed: no measurable hold time. Disabled. It is not copied."
+            "(@notdecu). A later recheck could not read the swaps, so hold time is unknown. "
+            "A missing read does not count as bad performance. It stays on the watch list "
+            "and is not copied."
         ),
         copy_allowed=False,
         max_copy_usd=85.0,
-        enabled=False,
+        enabled=True,
         checks_out=True,
         needs_reverification=True,
     ),
@@ -90,12 +93,13 @@ TRACKED_WALLETS: list[TrackedWallet] = [
             "tokens, and signed a buy that spent about $200 USDC on a pump.fun coin. pump.fun "
             "has a profile for this address. Kept on. That profile says not to copy him; this "
             "bot only paper-trades. Evening recheck found one signer buy with another "
-            "wallet selling that coin in the same transaction, and no completed hold. "
-            "Disabled. It is not copied."
+            "wallet selling that coin in the same transaction, and the read did not "
+            "include a completed hold. The missing history is not a performance fail. "
+            "It stays on the watch list and is not copied."
         ),
         copy_allowed=False,
         max_copy_usd=80.0,
-        enabled=False,
+        enabled=True,
         checks_out=True,
         needs_reverification=True,
     ),
@@ -127,6 +131,16 @@ TRACKED_WALLETS: list[TrackedWallet] = [
         checks_out=True,
     ),
 ]
+
+
+def note_wallet_check(wallet: TrackedWallet, *, data_error: str | None = None, failed_performance: bool = False) -> None:
+    """A failed fetch must not turn a wallet off. Only a real performance miss does."""
+    if data_error:
+        wallet.needs_reverification = True
+        return
+    if failed_performance:
+        wallet.enabled = False
+        wallet.copy_allowed = False
 
 
 class WalletCopyManager:

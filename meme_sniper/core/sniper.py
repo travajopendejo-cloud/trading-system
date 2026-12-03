@@ -84,8 +84,9 @@ class MemeSniper:
 
     def handle_copy_signal(self, signal: CopySignal, token: TokenInfo) -> Position | None:
         """Paper-copy a wallet buy only after the same safety filters as a normal snipe."""
-        if signal.wallet_address not in self.wallet_copy.wallets:
-            logger.info("Ignored copy from %s because that wallet is not enabled", signal.wallet_name)
+        wallet = self.wallet_copy.wallets.get(signal.wallet_address)
+        if wallet is None or not wallet.copy_allowed:
+            logger.info("Ignored copy from %s because that wallet is not cleared to copy", signal.wallet_name)
             return None
         if not token.symbol:
             token.symbol = signal.token_symbol
