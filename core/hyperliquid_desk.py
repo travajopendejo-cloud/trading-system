@@ -140,12 +140,18 @@ def mean_reversion_signal(closes: list[float], lookback: int = REVERT_LOOKBACK) 
     return None
 
 
-def choose_signal(highs: list[float], lows: list[float], closes: list[float]) -> tuple[str | None, str | None]:
+def choose_signal(
+    highs: list[float],
+    lows: list[float],
+    closes: list[float],
+    trend_lookback: int = TREND_LOOKBACK,
+    revert_lookback: int = REVERT_LOOKBACK,
+) -> tuple[str | None, str | None]:
     """Trend first, in either direction. Mean reversion only when trend is flat."""
-    trend = trend_signal(highs, lows, closes)
+    trend = trend_signal(highs, lows, closes, trend_lookback)
     if trend:
         return trend, "trend"
-    revert = mean_reversion_signal(closes)
+    revert = mean_reversion_signal(closes, revert_lookback)
     if revert:
         return revert, "mean_reversion"
     return None, None
@@ -171,6 +177,13 @@ class HyperliquidDesk:
         self.positions: dict[str, dict] = {}
         self.long_realized = 0.0
         self.short_realized = 0.0
+        self.research_paused = False
+        self.params = {
+            "trend_lookback": TREND_LOOKBACK,
+            "revert_lookback": REVERT_LOOKBACK,
+            "trend_stop": TREND_STOP,
+            "revert_stop": REVERT_STOP,
+        }
         self.candles: dict[str, list[dict]] = {}
         self.last_quotes: dict[str, dict] = {}
         self._loaded = False
@@ -208,7 +221,7 @@ class HyperliquidDesk:
         self._apply_funding(quotes, now)
         self._exit_risk(quotes, now)
         self._sync_guard(quotes)
-        if self.guard is not None and self.guard.exposure_scale("hyperliquid") == 0:
+        if self.research_paused or (self.guard is not None and self.guard.exposure_scale("hyperliquid") == 0):
             self._flatten(quotes, now, "paused")
         elif scale > 0 and candles:
             self._open_signals(quotes, candles, scale, now)
@@ -274,7 +287,7 @@ class HyperliquidDesk:
             "initial": self.initial,
             "long_pnl": round(long_pnl, 2),
             "short_pnl": round(short_pnl, 2),
-            "paused": paused,
+            "paused": paused or self.research_paused,
             "max_leverage": MAX_LEVERAGE,
             "positions": rows,
         }
@@ -326,17 +339,20 @@ class HyperliquidDesk:
             if coin in self.positions:
                 continue
             bars = candles.get(coin) or []
-            if len(bars) < TREND_LOOKBACK + 1:
+            needed = max(int(self.params["trend_lookback"]), int(self.params["revert_lookback"])) + 1
+            if len(bars) < needed:
                 continue
             side, signal = choose_signal(
                 [bar["h"] for bar in bars],
                 [bar["l"] for bar in bars],
                 [bar["c"] for bar in bars],
+                int(self.params["trend_lookback"]),
+                int(self.params["revert_lookback"]),
             )
             mark = (quotes.get(coin) or {}).get("mid")
             if side is None or signal is None or not mark:
                 continue
-            stop_pct = TREND_STOP if signal == "trend" else REVERT_STOP
+            stop_pct = float(self.params["trend_stop"] if signal == "trend" else self.params["revert_stop"])
             notional = position_notional(equity, stop_pct, scale)
             if notional <= 0:
                 continue
@@ -411,6 +427,8 @@ class HyperliquidDesk:
                 "cash": self.cash,
                 "long_realized": self.long_realized,
                 "short_realized": self.short_realized,
+                "params": self.params,
+                "research_paused": self.research_paused,
                 "positions": rows,
             },
         )
@@ -428,6 +446,9 @@ class HyperliquidDesk:
         self.cash = float(saved.get("cash", self.cash))
         self.long_realized = float(saved.get("long_realized", 0))
         self.short_realized = float(saved.get("short_realized", 0))
+        self.research_paused = bool(saved.get("research_paused", False))
+        if isinstance(saved.get("params"), dict):
+            self.params.update(saved["params"])
         self.positions = {}
         for row in saved.get("positions") or []:
             coin = row.get("coin")

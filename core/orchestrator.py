@@ -22,6 +22,7 @@ from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
 from core.live_prices import latest_price
 from core.hyperliquid_desk import HyperliquidDesk
+from core.hyperliquid_research import maybe_run as maybe_run_research
 from core.positions import coin_position, entry_from_orders, unrealized_pnl
 from core.trade_log import backfill_open_event, later_resize_date, reconcile_size_event, with_summary
 from core.performance import calendar_pnl, summarize
@@ -193,6 +194,7 @@ class Orchestrator:
             get_performance=self.get_performance,
             get_trades=self.get_trade_log,
             get_copy_test=self.get_copy_test,
+            get_research=self.get_research,
             touch_heartbeat=self.touch_heartbeat,
         )
         self.dashboard.start()
@@ -235,6 +237,10 @@ class Orchestrator:
                 await asyncio.to_thread(self.hyperliquid.refresh_from_public)
             except Exception as exc:
                 logger.warning("hyperliquid_desk_failed", error=str(exc))
+            try:
+                await asyncio.to_thread(maybe_run_research, self.hyperliquid)
+            except Exception as exc:
+                logger.warning("hyperliquid_research_failed", error=str(exc))
             await asyncio.sleep(60)
 
     def get_status(self) -> dict[str, Any]:
@@ -415,6 +421,12 @@ class Orchestrator:
 
     def get_trade_log(self) -> dict:
         return {"trades": self.trade_log(limit=None)}
+
+    def get_research(self) -> dict:
+        saved = self.store.load_blob("hyperliquid_research")
+        if not isinstance(saved, dict):
+            return {"ran": False, "rows": [], "switched": False, "current_passed": None}
+        return saved
 
     def get_copy_test(self) -> dict:
         service = getattr(self, "meme_sniper", None)

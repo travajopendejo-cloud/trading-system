@@ -479,6 +479,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     get_performance: Callable[[], dict[str, Any]] = lambda: {}
     get_trades: Callable[[], dict[str, Any]] = lambda: {"trades": []}
     get_copy_test: Callable[[], dict[str, Any]] = lambda: {"summary": [], "trades": []}
+    get_research: Callable[[], dict[str, Any]] = lambda: {"ran": False, "rows": []}
     touch_heartbeat: Callable[[], None] | None = None
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -522,6 +523,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 # Read the callback from the class so a plain function is not bound to the handler.
                 getter = getattr(type(self), "get_trades", None)
                 data = getter() if getter is not None else {"trades": []}
+                self._send(json.dumps(data).encode(), "application/json")
+            except Exception as exc:
+                self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
+        elif path == "/api/research":
+            try:
+                getter = getattr(type(self), "get_research", None)
+                data = getter() if getter is not None else {"ran": False, "rows": []}
                 self._send(json.dumps(data).encode(), "application/json")
             except Exception as exc:
                 self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
@@ -587,6 +595,7 @@ class DashboardServer:
         get_performance: Callable[[], dict[str, Any]] | None = None,
         get_trades: Callable[[], dict[str, Any]] | None = None,
         get_copy_test: Callable[[], dict[str, Any]] | None = None,
+        get_research: Callable[[], dict[str, Any]] | None = None,
         touch_heartbeat: Callable[[], None] | None = None,
     ) -> None:
         self.host = host
@@ -597,6 +606,7 @@ class DashboardServer:
         self._get_performance = get_performance or (lambda: {})
         self._get_trades = get_trades or (lambda: {"trades": []})
         self._get_copy_test = get_copy_test or (lambda: {"summary": [], "trades": []})
+        self._get_research = get_research or (lambda: {"ran": False, "rows": []})
         self._touch_heartbeat = touch_heartbeat
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -609,6 +619,7 @@ class DashboardServer:
         handler.get_performance = self._get_performance  # type: ignore
         handler.get_trades = self._get_trades  # type: ignore
         handler.get_copy_test = self._get_copy_test  # type: ignore
+        handler.get_research = self._get_research  # type: ignore
         handler.touch_heartbeat = self._touch_heartbeat  # type: ignore
 
         self._server = HTTPServer((self.host, self.port), handler)
