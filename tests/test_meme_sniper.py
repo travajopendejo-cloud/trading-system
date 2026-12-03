@@ -28,7 +28,13 @@ from meme_sniper.core.settings import (
     solana_rpc_url,
 )
 from meme_sniper.core.sniper import MemeSniper
-from meme_sniper.core.wallet_copy import TRACKED_WALLETS, CopySignal, TrackedWallet, WalletCopyManager
+from meme_sniper.core.wallet_copy import (
+    TRACKED_WALLETS,
+    CopySignal,
+    TrackedWallet,
+    WalletCopyManager,
+    note_wallet_check,
+)
 from meme_sniper.core.wallet_monitor import WalletMonitor
 
 
@@ -185,8 +191,8 @@ def rpc_tx(wallet, signer, deltas, err=None, signature="sig"):
 def test_tracked_wallets_match_on_chain_review():
     enabled = {wallet.name for wallet in TRACKED_WALLETS if wallet.enabled}
     disabled = {wallet.name for wallet in TRACKED_WALLETS if not wallet.enabled}
-    assert enabled == set()
-    assert disabled == {"Cented", "Decu", "Hermes", "Naseem", "Dingaling"}
+    assert enabled == {"Cented", "Decu", "Hermes"}
+    assert disabled == {"Naseem", "Dingaling"}
     for wallet in TRACKED_WALLETS:
         assert looks_like_mint(wallet.address)
         assert wallet.notes
@@ -196,8 +202,14 @@ def test_tracked_wallets_match_on_chain_review():
     assert all(wallet.copy_allowed is False for wallet in TRACKED_WALLETS)
     manager = WalletCopyManager()
     assert NASEEM not in manager.wallets
-    assert HERMES not in manager.wallets
+    assert HERMES in manager.wallets
     assert manager.should_copy(HERMES, MINT, "T", 1, 80) is None
+    watched = next(wallet for wallet in TRACKED_WALLETS if wallet.name == "Cented")
+    note_wallet_check(watched, data_error="RPC timeout")
+    assert watched.enabled is True
+    note_wallet_check(watched, failed_performance=True)
+    assert watched.enabled is False
+    watched.enabled = True
 
 
 def test_filters_block_unsafe_tokens_and_allow_checked_ones():
@@ -642,10 +654,8 @@ def test_dashboard_status_includes_sniper_history_and_stays_importable():
 
     orchestrator = Orchestrator(config)
     status = orchestrator.get_status()
-    assert status["sniper"]["tracked_wallets"] == []
-    assert "Cented" in status["sniper"]["disabled_wallets"]
-    assert "Decu" in status["sniper"]["disabled_wallets"]
-    assert "Hermes" in status["sniper"]["disabled_wallets"]
+    assert status["sniper"]["tracked_wallets"] == ["Cented", "Decu", "Hermes"]
+    assert "Cented" not in status["sniper"]["disabled_wallets"]
     assert "Naseem" in status["sniper"]["disabled_wallets"]
     assert "Dingaling" in status["sniper"]["disabled_wallets"]
     assert status["sniper"]["mode"] == "paper"
