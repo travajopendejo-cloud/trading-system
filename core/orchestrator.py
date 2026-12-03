@@ -353,6 +353,7 @@ class Orchestrator:
             "halted": self.risk.halted if self.risk else False,
             "sniper": self._sniper_status(),
             "hyperliquid": self.hyperliquid.status(),
+            "research": self._research_summary(),
             "allocation": self._allocation_for_status(),
             "risk_guard": self.guard.status(),
             "calendar": self._calendar(),
@@ -421,6 +422,14 @@ class Orchestrator:
 
     def get_trade_log(self) -> dict:
         return {"trades": self.trade_log(limit=None)}
+
+    def _research_summary(self) -> dict:
+        saved = self.get_research()
+        return {
+            "ran_at": saved.get("ran_at"),
+            "switched": bool(saved.get("switched")),
+            "current_passed": saved.get("current_passed"),
+        }
 
     def get_research(self) -> dict:
         saved = self.store.load_blob("hyperliquid_research")

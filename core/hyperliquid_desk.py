@@ -177,6 +177,9 @@ class HyperliquidDesk:
         self.positions: dict[str, dict] = {}
         self.long_realized = 0.0
         self.short_realized = 0.0
+        self.fees_paid = 0.0
+        self.funding_paid = 0.0
+        self.closed: list[dict] = []
         self.research_paused = False
         self.params = {
             "trend_lookback": TREND_LOOKBACK,
@@ -281,12 +284,17 @@ class HyperliquidDesk:
                     "signal": position["signal"],
                 }
             )
+        wins = sum(1 for row in self.closed if row["pnl"] > 0)
         return {
             "label": "Paper forward test",
             "equity": round(equity, 2),
             "initial": self.initial,
             "long_pnl": round(long_pnl, 2),
             "short_pnl": round(short_pnl, 2),
+            "win_rate_pct": None if not self.closed else round(100.0 * wins / len(self.closed), 1),
+            "fees_paid": round(self.fees_paid, 4),
+            "funding_paid": round(self.funding_paid, 4),
+            "closed_trades": len(self.closed),
             "paused": paused or self.research_paused,
             "max_leverage": MAX_LEVERAGE,
             "positions": rows,
@@ -310,6 +318,7 @@ class HyperliquidDesk:
             payment = position["notional"] * rate * hours
             if position["side"] == "short":
                 payment = -payment
+            self.funding_paid += payment
             self._book(coin, position, -payment)
             position["funded_at"] = previous + _hours(hours)
 
@@ -358,6 +367,7 @@ class HyperliquidDesk:
                 continue
             entry = float(mark)
             fee = notional * TAKER_FEE
+            self.fees_paid += fee
             self._book(coin, {"side": side}, -fee)
             self.positions[coin] = {
                 "side": side,
@@ -376,8 +386,12 @@ class HyperliquidDesk:
         position = self.positions.get(coin)
         if position is None:
             return
-        gain = _unrealized(position, price) - position["notional"] * TAKER_FEE
+        exit_fee = position["notional"] * TAKER_FEE
+        self.fees_paid += exit_fee
+        gain = _unrealized(position, price) - exit_fee
         self._book(coin, position, gain)
+        self.closed.append({"side": position["side"], "pnl": gain, "signal": position.get("signal") or ""})
+        self.closed = self.closed[-200:]
         self._log(coin, position, "close", price, gain, now, reason)
         self.positions.pop(coin, None)
 
@@ -429,6 +443,9 @@ class HyperliquidDesk:
                 "short_realized": self.short_realized,
                 "params": self.params,
                 "research_paused": self.research_paused,
+                "fees_paid": self.fees_paid,
+                "funding_paid": self.funding_paid,
+                "closed": self.closed,
                 "positions": rows,
             },
         )
@@ -447,6 +464,9 @@ class HyperliquidDesk:
         self.long_realized = float(saved.get("long_realized", 0))
         self.short_realized = float(saved.get("short_realized", 0))
         self.research_paused = bool(saved.get("research_paused", False))
+        self.fees_paid = float(saved.get("fees_paid", 0))
+        self.funding_paid = float(saved.get("funding_paid", 0))
+        self.closed = list(saved.get("closed") or [])
         if isinstance(saved.get("params"), dict):
             self.params.update(saved["params"])
         self.positions = {}

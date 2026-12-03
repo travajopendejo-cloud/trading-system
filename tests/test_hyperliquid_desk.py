@@ -24,6 +24,32 @@ def _bars(closes, spread=1.0):
     return [{"h": price + spread, "l": price - spread, "c": price, "t": index} for index, price in enumerate(closes)]
 
 
+def test_results_card_shows_long_and_short_pnl_fees_and_funding():
+    from core.dashboard import DASHBOARD_HTML
+
+    store = StateStore.local()
+    desk = HyperliquidDesk(lambda: store)
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    closes = [float(i) for i in range(1, 30)]
+    desk.on_market({"BTC": {"mid": closes[-1], "funding": 0.001}}, {"BTC": _bars(closes, 0.2)}, now)
+    assert desk.fees_paid > 0
+    desk.on_market({"BTC": {"mid": closes[-1], "funding": 0.001}}, None, now + timedelta(hours=1))
+    assert desk.funding_paid > 0
+    position = desk.positions["BTC"]
+    desk.on_market({"BTC": {"mid": position["entry"] * 1.2, "funding": 0}}, None, now + timedelta(hours=2))
+    # A profit that does not hit the stop stays open, so close it through the stop the other way.
+    desk.on_market({"BTC": {"mid": position["stop"] - 1, "funding": 0}}, None, now + timedelta(hours=3))
+    page = desk.status()
+    assert page["label"] == "Paper forward test"
+    assert page["fees_paid"] > 0
+    assert page["funding_paid"] > 0
+    assert page["closed_trades"] == 1
+    assert page["win_rate_pct"] == 0.0
+    assert "Long P&L" not in DASHBOARD_HTML or "desk-results-body" in DASHBOARD_HTML
+    assert "Paper forward test" in DASHBOARD_HTML
+    assert 'id="desk-results-body"' in DASHBOARD_HTML
+
+
 def test_allocation_moves_one_thousand_from_trend_to_the_desk():
     config = load_global_config("config/global.yaml")
     orchestrator = Orchestrator(config)
