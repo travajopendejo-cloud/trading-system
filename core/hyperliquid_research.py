@@ -94,6 +94,31 @@ def select_variant(candles: dict[str, list[dict]], current: dict) -> dict[str, A
     }
 
 
+def mode_from_result(result: dict | None) -> str | None:
+    """active, probation, or paused. A sample under 30 trades is probation, not a stop."""
+    if not isinstance(result, dict):
+        return None
+    if result.get("switched") or result.get("current_passed") is True:
+        return "active"
+    row = _current_row(result)
+    if row is None and result.get("current_passed") is None:
+        return None
+    trades = int((row or {}).get("trades") or 0)
+    reason = str((row or {}).get("reason") or "")
+    if trades < MIN_TRADES or "30" in reason:
+        return "probation"
+    return "paused"
+
+
+def _current_row(result: dict) -> dict | None:
+    rows = [row for row in (result.get("rows") or []) if isinstance(row, dict)]
+    current = result.get("current")
+    for row in rows:
+        if row.get("params") == current:
+            return row
+    return rows[0] if rows else None
+
+
 def maybe_run(desk: HyperliquidDesk, now: datetime | None = None, candles: dict | None = None) -> dict | None:
     """Run during the 02:00 UTC hour. A second call the same day does nothing."""
     moment = now or datetime.now(timezone.utc)
@@ -110,11 +135,22 @@ def maybe_run(desk: HyperliquidDesk, now: datetime | None = None, candles: dict 
     result = select_variant(candles if candles is not None else desk.candles, dict(desk.params))
     result["day"] = today
     result["ran_at"] = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+    mode = mode_from_result(result)
+    result["mode"] = mode or "active"
     if result["switched"]:
         desk.params = dict(result["chosen"])
         desk.research_paused = False
-    elif not result["current_passed"]:
+        desk.probation = False
+        result["mode"] = "active"
+    elif mode == "probation":
+        desk.research_paused = False
+        desk.probation = True
+    elif mode == "paused":
         desk.research_paused = True
+        desk.probation = False
+    else:
+        desk.research_paused = False
+        desk.probation = False
     desk._persist()
     if store is not None:
         store.save_blob("hyperliquid_research", result)

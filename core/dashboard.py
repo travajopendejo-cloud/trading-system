@@ -304,7 +304,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const win = desk.win_rate_pct == null ? 'no closed trades yet' : desk.win_rate_pct + '% of closed trades won';
           const research = data.research || {};
           const researchLine = research.ran_at
-            ? ' Last research ' + research.ran_at + (research.current_passed ? ', the live book passed.' : ', the live book did not pass.')
+            ? ' Last research ' + research.ran_at + '. Mode: ' + (desk.mode || research.mode || 'active') + '.'
             : ' Research has not run yet.';
           deskEl.textContent = 'Paper forward test. Equity $' + Number(desk.equity || 0).toFixed(2)
             + '. Long P&L $' + Number(desk.long_pnl || 0).toFixed(2)

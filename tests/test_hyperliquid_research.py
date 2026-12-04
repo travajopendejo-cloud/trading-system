@@ -41,11 +41,45 @@ def test_short_history_fails_and_a_failed_night_pauses_the_desk():
         assert maybe_run(desk, datetime(2026, 12, 2, 9, tzinfo=timezone.utc), {}) is None
         result = maybe_run(desk, night, {})
         assert result["current_passed"] is False
-        assert desk.research_paused is True
+        assert result["mode"] == "probation"
+        assert desk.research_paused is False
+        assert desk.probation is True
+        assert desk.risk_fraction == 0.0075
         assert store.load_blob("hyperliquid_research")["day"] == "2026-12-02"
         assert maybe_run(desk, night, {}) is None
     finally:
         research.select_variant = select_variant
+
+
+def test_a_hard_failure_still_pauses_and_a_small_sample_does_not():
+    from core.hyperliquid_research import mode_from_result
+    from core.hyperliquid_desk import position_notional
+
+    assert mode_from_result({"current_passed": False, "rows": [{"trades": 11, "reason": "fewer than 30 trades"}]}) == "probation"
+    assert mode_from_result({
+        "current_passed": False,
+        "rows": [{"trades": 40, "reason": "expectancy is not positive after fees", "expectancy": -2, "max_drawdown_pct": 10}],
+    }) == "paused"
+    full = position_notional(1000, 0.04)
+    half = position_notional(1000, 0.04, risk_fraction=0.0075)
+    assert half == full / 2
+    assert half <= 10 * 1000
+
+
+def test_a_saved_small_sample_pause_reopens_on_probation():
+    store = StateStore.local()
+    store.save_blob("hyperliquid_research", {
+        "day": "2026-12-03",
+        "current_passed": False,
+        "rows": [{"trades": 11, "reason": "fewer than 30 trades", "params": {}}],
+        "current": {},
+    })
+    store.save_blob("hyperliquid_desk", {"cash": 1000, "research_paused": True, "positions": []})
+    desk = HyperliquidDesk(lambda: store)
+    desk.load()
+    assert desk.research_paused is False
+    assert desk.probation is True
+    assert desk.mode == "probation"
 
 
 def test_a_better_holdout_switches_and_does_not_pause(monkeypatch):

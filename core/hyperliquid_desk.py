@@ -19,6 +19,7 @@ COINS = ("BTC", "ETH", "SOL", "HYPE")
 DESK_CAPITAL = 1000.0
 MAX_LEVERAGE = 10.0
 RISK_FRACTION = 0.015
+PROBATION_RISK = 0.0075
 TAKER_FEE = 0.00045
 MAINTENANCE = 0.01
 TREND_LOOKBACK = 20
@@ -82,11 +83,17 @@ def parse_candles(payload: Any) -> list[dict[str, float]]:
     return rows
 
 
-def position_notional(equity: float, stop_pct: float, scale: float = 1.0) -> float:
-    """Dollar size whose stop loses at most 1.5% of equity, and never above 10x."""
+def position_notional(
+    equity: float,
+    stop_pct: float,
+    scale: float = 1.0,
+    risk_fraction: float | None = None,
+) -> float:
+    """Dollar size whose stop loses at most the risk fraction, and never above 10x."""
     if equity <= 0 or stop_pct <= 0 or scale <= 0:
         return 0.0
-    risk_size = (RISK_FRACTION * float(equity)) / float(stop_pct)
+    risk = RISK_FRACTION if risk_fraction is None else float(risk_fraction)
+    risk_size = (risk * float(equity)) / float(stop_pct)
     cap = MAX_LEVERAGE * float(equity) * min(1.0, float(scale))
     return min(risk_size, cap)
 
@@ -181,6 +188,7 @@ class HyperliquidDesk:
         self.funding_paid = 0.0
         self.closed: list[dict] = []
         self.research_paused = False
+        self.probation = False
         self.params = {
             "trend_lookback": TREND_LOOKBACK,
             "revert_lookback": REVERT_LOOKBACK,
@@ -191,6 +199,18 @@ class HyperliquidDesk:
         self.last_quotes: dict[str, dict] = {}
         self._loaded = False
         self._last_candle_pull: datetime | None = None
+
+    @property
+    def risk_fraction(self) -> float:
+        return PROBATION_RISK if self.probation else RISK_FRACTION
+
+    @property
+    def mode(self) -> str:
+        if self.research_paused:
+            return "paused"
+        if self.probation:
+            return "probation"
+        return "active"
 
     def mark_equity(self, quotes: dict[str, dict] | None = None) -> float:
         marks = self.last_quotes if quotes is None else quotes
@@ -296,6 +316,7 @@ class HyperliquidDesk:
             "funding_paid": round(self.funding_paid, 4),
             "closed_trades": len(self.closed),
             "paused": paused or self.research_paused,
+            "mode": self.mode,
             "max_leverage": MAX_LEVERAGE,
             "positions": rows,
         }
@@ -362,7 +383,7 @@ class HyperliquidDesk:
             if side is None or signal is None or not mark:
                 continue
             stop_pct = float(self.params["trend_stop"] if signal == "trend" else self.params["revert_stop"])
-            notional = position_notional(equity, stop_pct, scale)
+            notional = position_notional(equity, stop_pct, scale, self.risk_fraction)
             if notional <= 0:
                 continue
             entry = float(mark)
@@ -443,6 +464,7 @@ class HyperliquidDesk:
                 "short_realized": self.short_realized,
                 "params": self.params,
                 "research_paused": self.research_paused,
+                "probation": self.probation,
                 "fees_paid": self.fees_paid,
                 "funding_paid": self.funding_paid,
                 "closed": self.closed,
@@ -464,9 +486,30 @@ class HyperliquidDesk:
         self.long_realized = float(saved.get("long_realized", 0))
         self.short_realized = float(saved.get("short_realized", 0))
         self.research_paused = bool(saved.get("research_paused", False))
+        self.probation = bool(saved.get("probation", False))
+        self._apply_saved_research()
         self.fees_paid = float(saved.get("fees_paid", 0))
         self.funding_paid = float(saved.get("funding_paid", 0))
         self.closed = list(saved.get("closed") or [])
+
+    def _apply_saved_research(self) -> None:
+        """A book paused only for a small sample goes back to probation on startup."""
+        from core.hyperliquid_research import mode_from_result
+
+        store = self.store_getter() if self.store_getter else None
+        if store is None:
+            return
+        saved = store.load_blob("hyperliquid_research")
+        mode = mode_from_result(saved if isinstance(saved, dict) else None)
+        if mode is None:
+            return
+        self.research_paused = mode == "paused"
+        self.probation = mode == "probation"
+        if isinstance(saved, dict) and saved.get("mode") != mode:
+            saved = dict(saved)
+            saved["mode"] = mode
+            store.save_blob("hyperliquid_research", saved)
+        self._persist()
         if isinstance(saved.get("params"), dict):
             self.params.update(saved["params"])
         self.positions = {}

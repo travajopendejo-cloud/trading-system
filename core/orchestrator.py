@@ -429,6 +429,7 @@ class Orchestrator:
             "ran_at": saved.get("ran_at"),
             "switched": bool(saved.get("switched")),
             "current_passed": saved.get("current_passed"),
+            "mode": saved.get("mode") or self.hyperliquid.mode,
         }
 
     def get_research(self) -> dict:
