@@ -197,6 +197,7 @@ class HyperliquidDesk:
         }
         self.candles: dict[str, list[dict]] = {}
         self.last_quotes: dict[str, dict] = {}
+        self.quotes_stale = False
         self._loaded = False
         self._last_candle_pull: datetime | None = None
 
@@ -251,13 +252,59 @@ class HyperliquidDesk:
         self._sync_guard(quotes)
         self._persist()
 
+    def adopt_quotes(self, quote_fn) -> None:
+        """Copy the shared live marks onto the desk. A miss keeps the previous mid."""
+        now = datetime.now(timezone.utc)
+        updated: dict[str, dict] = {}
+        any_fresh = False
+        for coin in COINS:
+            previous = dict(self.last_quotes.get(coin) or {})
+            try:
+                mark = quote_fn(coin) or {}
+            except Exception:
+                mark = {}
+            price = mark.get("price")
+            fresh = bool(price) and not mark.get("stale")
+            if price:
+                any_fresh = any_fresh or fresh
+                updated[coin] = {
+                    "mid": float(price),
+                    "funding": float(previous.get("funding") or 0),
+                    "at": now if fresh else previous.get("at") or now,
+                    "stale": not fresh,
+                }
+            elif previous.get("mid"):
+                previous["stale"] = True
+                updated[coin] = previous
+        self.last_quotes = updated
+        self.quotes_stale = not any_fresh
+
     def refresh_from_public(self, now: datetime | None = None) -> None:
         moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        contexts: dict[str, dict] = {}
         try:
-            quotes = parse_contexts(post_info({"type": "metaAndAssetCtxs"}))
+            contexts = parse_contexts(post_info({"type": "metaAndAssetCtxs"}))
         except Exception as exc:
-            logger.info("Hyperliquid prices unavailable: %s", exc)
+            logger.info("Hyperliquid funding unavailable: %s", exc)
+        from core.live_prices import quote, refresh
+
+        refresh(force=True)
+        self.adopt_quotes(quote)
+        for coin, ctx in contexts.items():
+            row = self.last_quotes.get(coin)
+            if row is None:
+                continue
+            try:
+                row["funding"] = float(ctx.get("funding") or 0)
+            except (TypeError, ValueError):
+                pass
+        if self.quotes_stale or not self.last_quotes:
+            self._sync_guard(self.last_quotes)
+            self._persist()
             return
+        quotes = self.last_quotes
         candles = self.candles
         if self._last_candle_pull is None or (moment - self._last_candle_pull).total_seconds() >= 3600:
             fetched: dict[str, list[dict]] = {}
@@ -278,18 +325,41 @@ class HyperliquidDesk:
                 self.candles = fetched
                 candles = fetched
                 self._last_candle_pull = moment
+        self._stamp_live_closes(quotes)
         self.on_market(quotes, candles, moment)
 
+    def _stamp_live_closes(self, quotes: dict[str, dict]) -> None:
+        """The newest candle close follows the live mark, so the signal does too."""
+        for coin, bars in self.candles.items():
+            quote = quotes.get(coin) or {}
+            mid = quote.get("mid")
+            if not bars or not mid or quote.get("stale"):
+                continue
+            last = bars[-1]
+            price = float(mid)
+            last["c"] = price
+            last["h"] = max(float(last.get("h") or price), price)
+            last["l"] = min(float(last.get("l") or price), price)
+
     def status(self, quotes: dict[str, dict] | None = None) -> dict[str, Any]:
-        marks = quotes or {}
+        marks = self.last_quotes if quotes is None else quotes
         long_pnl, short_pnl = self.side_pnl(marks)
         equity = self.mark_equity(marks)
         paused = False
         if self.guard is not None:
             paused = "hyperliquid" in self.guard.paused_bots
+        now = datetime.now(timezone.utc)
         rows = []
         for coin, position in self.positions.items():
-            mark = (marks.get(coin) or {}).get("mid") or position["entry"]
+            quote = marks.get(coin) or {}
+            mark = quote.get("mid")
+            stamp = quote.get("at")
+            age = None
+            if isinstance(stamp, datetime):
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                age = max(0, int((now - stamp.astimezone(timezone.utc)).total_seconds()))
+            stale = True if not mark else bool(quote.get("stale"))
             rows.append(
                 {
                     "bot": "hyperliquid",
@@ -298,7 +368,9 @@ class HyperliquidDesk:
                     "amount": round(position["notional"] / position["entry"], 8),
                     "notional": round(position["notional"], 2),
                     "entry_price": position["entry"],
-                    "mark_price": mark,
+                    "mark_price": None if not mark else float(mark),
+                    "stale": stale,
+                    "price_age_seconds": age,
                     "leverage": round(position["leverage"], 2),
                     "stop": position["stop"],
                     "signal": position["signal"],
@@ -317,6 +389,7 @@ class HyperliquidDesk:
             "closed_trades": len(self.closed),
             "paused": paused or self.research_paused,
             "mode": self.mode,
+            "prices_stale": any(row["stale"] for row in rows),
             "max_leverage": MAX_LEVERAGE,
             "positions": rows,
         }
@@ -346,8 +419,9 @@ class HyperliquidDesk:
     def _exit_risk(self, quotes: dict[str, dict], now: datetime) -> None:
         equity = max(self.mark_equity(quotes), 1.0)
         for coin, position in list(self.positions.items()):
-            mark = (quotes.get(coin) or {}).get("mid")
-            if not mark:
+            quote = quotes.get(coin) or {}
+            mark = quote.get("mid")
+            if not mark or quote.get("stale"):
                 continue
             mark = float(mark)
             liq = liquidation_price(position["entry"], position["side"], position["notional"], equity)
@@ -360,7 +434,10 @@ class HyperliquidDesk:
 
     def _flatten(self, quotes: dict[str, dict], now: datetime, reason: str) -> None:
         for coin, position in list(self.positions.items()):
-            mark = (quotes.get(coin) or {}).get("mid") or position["entry"]
+            quote = quotes.get(coin) or {}
+            mark = quote.get("mid")
+            if not mark or quote.get("stale"):
+                continue
             self._close(coin, float(mark), now, reason)
 
     def _open_signals(self, quotes: dict[str, dict], candles: dict[str, list[dict]], scale: float, now: datetime) -> None:
@@ -379,8 +456,9 @@ class HyperliquidDesk:
                 int(self.params["trend_lookback"]),
                 int(self.params["revert_lookback"]),
             )
-            mark = (quotes.get(coin) or {}).get("mid")
-            if side is None or signal is None or not mark:
+            quote = quotes.get(coin) or {}
+            mark = quote.get("mid")
+            if side is None or signal is None or not mark or quote.get("stale"):
                 continue
             stop_pct = float(self.params["trend_stop"] if signal == "trend" else self.params["revert_stop"])
             notional = position_notional(equity, stop_pct, scale, self.risk_fraction)

@@ -20,7 +20,7 @@ from bots.breakout_bot import BreakoutBot
 from bots.ensemble_trend_bot import EnsembleTrendBot
 from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
-from core.live_prices import latest_price
+from core.live_prices import quote as live_quote
 from core.hyperliquid_desk import HyperliquidDesk
 from core.hyperliquid_research import maybe_run as maybe_run_research
 from core.positions import coin_position, entry_from_orders, unrealized_pnl
@@ -243,6 +243,54 @@ class Orchestrator:
                 logger.warning("hyperliquid_research_failed", error=str(exc))
             await asyncio.sleep(60)
 
+    def _refresh_marks(self) -> None:
+        """One shared price pull for the desk, the trend bot, and the swing bot."""
+        needed = bool(getattr(self.hyperliquid, "positions", None))
+        if not needed:
+            for bot in self.bots.values():
+                weights = getattr(bot, "weights", {}) or {}
+                if any(abs(float(weight)) > 1e-9 for weight in weights.values()):
+                    needed = True
+                    break
+        if needed:
+            self.hyperliquid.adopt_quotes(live_quote)
+
+    def _weight_positions(self) -> tuple[list[dict], float]:
+        """Open coin positions marked with the shared live price, never the entry."""
+        rows: list[dict] = []
+        unrealized = 0.0
+        for name, bot in self.bots.items():
+            bot_equity = float(getattr(bot, "allocated_equity", 0) or getattr(bot, "equity", 0) or 0)
+            for symbol, weight in (getattr(bot, "weights", {}) or {}).items():
+                if abs(weight) <= 1e-9 or bot_equity <= 0:
+                    continue
+                mark_row = live_quote(symbol)
+                mark = mark_row.get("price")
+                entry = (getattr(bot, "entry_prices", {}) or {}).get(symbol)
+                if not entry:
+                    entry = entry_from_orders(getattr(bot, "paper_orders", []) or [], symbol)
+                if not entry or float(entry) <= 0:
+                    continue
+                entry = float(entry)
+                sized = coin_position(weight, bot_equity, entry)
+                if mark and float(mark) > 0:
+                    unrealized += unrealized_pnl(sized["amount"], entry, float(mark))
+                rows.append(
+                    {
+                        "bot": name,
+                        "symbol": symbol,
+                        "side": "long" if weight > 0 else "short",
+                        "amount": round(abs(sized["amount"]), 8),
+                        "notional": round(sized["notional"], 2),
+                        "weight": round(weight, 4),
+                        "entry_price": entry,
+                        "mark_price": None if not mark else float(mark),
+                        "stale": True if not mark else bool(mark_row.get("stale")),
+                        "price_age_seconds": mark_row.get("price_age_seconds"),
+                    }
+                )
+        return rows, unrealized
+
     def get_status(self) -> dict[str, Any]:
         """Return current system status for the dashboard API."""
         bots_info = []
@@ -268,33 +316,9 @@ class Orchestrator:
                     "amount": pos.amount,
                     "entry_price": pos.entry_price,
                 })
-        unrealized = 0.0
-        for name, bot in self.bots.items():
-            bot_equity = float(getattr(bot, "allocated_equity", 0) or getattr(bot, "equity", 0) or 0)
-            marks = getattr(bot, "last_prices", {}) or {}
-            for symbol, weight in (getattr(bot, "weights", {}) or {}).items():
-                if abs(weight) <= 1e-9 or bot_equity <= 0:
-                    continue
-                fallback = marks.get(symbol)
-                mark = latest_price(symbol, fallback)
-                if not mark or mark <= 0:
-                    continue
-                entry = (getattr(bot, "entry_prices", {}) or {}).get(symbol)
-                if not entry:
-                    entry = entry_from_orders(getattr(bot, "paper_orders", []) or [], symbol)
-                basis = entry or mark
-                sized = coin_position(weight, bot_equity, basis)
-                unrealized += unrealized_pnl(sized["amount"], basis, mark)
-                positions.append({
-                    "bot": name,
-                    "symbol": symbol,
-                    "side": "long" if weight > 0 else "short",
-                    "amount": round(abs(sized["amount"]), 8),
-                    "notional": round(sized["notional"], 2),
-                    "weight": round(weight, 4),
-                    "entry_price": basis,
-                    "mark_price": mark,
-                })
+        self._refresh_marks()
+        weighted, unrealized = self._weight_positions()
+        positions.extend(weighted)
 
         # Closed trades history
         closed_trades = []
@@ -388,30 +412,8 @@ class Orchestrator:
 
     def _reported_positions(self) -> list[dict]:
         """The same coin amounts the status page shows."""
-        rows = []
-        for name, bot in self.bots.items():
-            bot_equity = float(getattr(bot, "allocated_equity", 0) or getattr(bot, "equity", 0) or 0)
-            marks = getattr(bot, "last_prices", {}) or {}
-            for symbol, weight in (getattr(bot, "weights", {}) or {}).items():
-                if abs(weight) <= 1e-9 or bot_equity <= 0:
-                    continue
-                fallback = marks.get(symbol)
-                mark = latest_price(symbol, fallback)
-                if not mark or mark <= 0:
-                    continue
-                entry = (getattr(bot, "entry_prices", {}) or {}).get(symbol)
-                if not entry:
-                    entry = entry_from_orders(getattr(bot, "paper_orders", []) or [], symbol)
-                basis = entry or mark
-                sized = coin_position(weight, bot_equity, basis)
-                rows.append({
-                    "bot": name,
-                    "symbol": symbol,
-                    "side": "long" if weight > 0 else "short",
-                    "amount": round(abs(sized["amount"]), 8),
-                    "entry_price": basis,
-                    "mark_price": mark,
-                })
+        self._refresh_marks()
+        rows, _unrealized = self._weight_positions()
         service = getattr(self, "meme_sniper", None)
         if service is not None:
             try:
@@ -610,20 +612,23 @@ class Orchestrator:
     def _bot_unrealized(self, bot: Any) -> float:
         equity = float(getattr(bot, "allocated_equity", 0) or getattr(bot, "equity", 0) or 0)
         total = 0.0
-        marks = getattr(bot, "last_prices", {}) or {}
         for symbol, weight in (getattr(bot, "weights", {}) or {}).items():
             if abs(weight) <= 1e-9 or equity <= 0:
                 continue
-            mark = latest_price(symbol, marks.get(symbol))
-            if not mark or mark <= 0:
+            mark_row = live_quote(symbol)
+            mark = mark_row.get("price")
+            if not mark or float(mark) <= 0:
                 continue
-            entry = (getattr(bot, "entry_prices", {}) or {}).get(symbol) or mark
-            sized = coin_position(weight, equity, entry)
-            total += unrealized_pnl(sized["amount"], entry, mark)
+            entry = (getattr(bot, "entry_prices", {}) or {}).get(symbol)
+            if not entry or float(entry) <= 0:
+                continue
+            sized = coin_position(weight, equity, float(entry))
+            total += unrealized_pnl(sized["amount"], float(entry), float(mark))
         return total
 
     def get_performance(self) -> dict:
         """Closed-trade results for the performance page."""
+        self._refresh_marks()
         rows = self.allocation_rows()
         grouped: dict[str, list[dict]] = {row["key"]: [] for row in rows}
         combined = self._closed_for_reports()

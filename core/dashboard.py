@@ -154,6 +154,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <p class="refresh">The meme sniper's share is <code>portfolio_share</code> in config/global.yaml. Use 0.10 to 0.30. The other bots split the rest.</p>
   </div>
 
+  <div id="stale-warning" class="card" style="display:none;margin-bottom:16px;color:var(--red)"></div>
+
   <div class="grid" style="margin-bottom: 20px;">
     <div class="card"><h2>Equity</h2><div class="stat" id="equity">—</div></div>
     <div class="card"><h2>Drawdown</h2><div class="stat" id="drawdown">—</div></div>
@@ -174,9 +176,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div class="card positions">
       <h2>Open Positions</h2>
       <table>
-        <thead><tr><th>Bot</th><th>Symbol</th><th>Side</th><th>Size</th><th>Entry</th></tr></thead>
+        <thead><tr><th>Bot</th><th>Symbol</th><th>Side</th><th>Size</th><th>Entry</th><th>Mark</th></tr></thead>
         <tbody id="positions-body">
-          <tr><td colspan="5" style="color:var(--muted)">No open positions</td></tr>
+          <tr><td colspan="6" style="color:var(--muted)">No open positions</td></tr>
         </tbody>
       </table>
     </div>
@@ -389,17 +391,37 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       });
 
       // Open Positions
-      const tbody = document.getElementById('positions-body');
+      const warn = document.getElementById('stale-warning');
       const positions = data.positions || [];
+      const stale = positions.filter(p => p.stale);
+      if (warn) {
+        if (stale.length) {
+          const ages = stale.map(p => Number(p.price_age_seconds)).filter(n => !Number.isNaN(n) && n >= 0);
+          const oldest = ages.length ? Math.max.apply(null, ages) : null;
+          const ageText = oldest == null
+            ? 'The last good price has no timestamp.'
+            : 'The oldest of those prices is ' + oldest + ' seconds old.';
+          warn.style.display = 'block';
+          warn.textContent = 'Stale prices: ' + stale.length + ' open position'
+            + (stale.length === 1 ? '' : 's')
+            + ' could not be refreshed. ' + ageText
+            + ' The mark is the last good price, not the entry.';
+        } else {
+          warn.style.display = 'none';
+          warn.textContent = '';
+        }
+      }
+      const tbody = document.getElementById('positions-body');
       tbody.innerHTML = positions.length === 0
-        ? '<tr><td colspan="5" style="color:var(--muted)">No open positions</td></tr>'
+        ? '<tr><td colspan="6" style="color:var(--muted)">No open positions</td></tr>'
         : positions.map(p => `
           <tr>
             <td>${p.bot}</td>
-            <td>${p.symbol}</td>
+            <td>${p.symbol}${p.stale ? ' (stale)' : ''}</td>
             <td style="color:${p.side === 'long' ? 'var(--green)' : 'var(--red)'}">${p.side}</td>
             <td>${Number(p.amount).toFixed(5)}${p.notional ? ' ($' + Number(p.notional).toFixed(0) + ')' : ''}</td>
             <td>${fmtPx(p.entry_price)}</td>
+            <td>${p.mark_price == null ? '—' : fmtPx(p.mark_price)}</td>
           </tr>`).join('');
 
       const logBody = document.getElementById('trade-log-body');

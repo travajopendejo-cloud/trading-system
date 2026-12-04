@@ -244,7 +244,7 @@ class SwingBot:
             "SOLUSDT": "2020-08-11",
             "HYPEUSDT": "2024-01-01",
         }
-        data = ensure_cache(symbols)
+        data = ensure_cache(symbols, catch_up=True)
         coins = {symbol: frame_from_rows(rows) for symbol, rows in data.items() if rows}
         self.catch_up(coins)
 
