@@ -150,7 +150,10 @@ def test_memory_fallback_keeps_the_log_too():
 
 
 def test_open_positions_are_backfilled_once_and_status_shows_them(monkeypatch):
-    monkeypatch.setattr("core.orchestrator.latest_price", lambda symbol, fallback=None: fallback)
+    monkeypatch.setattr(
+        "core.orchestrator.live_quote",
+        lambda symbol: {"price": None, "stale": True, "price_age_seconds": None, "source": None},
+    )
     bot = EnsembleTrendBot(Config(), allocated_equity=9600, trading_mode="paper")
     bot.weights = {
         "BTCUSDT": -0.175,
@@ -237,7 +240,10 @@ def test_daily_decision_logs_the_open_once(tmp_path):
 
 
 def test_reconcile_makes_logged_coins_match_the_open_position(monkeypatch):
-    monkeypatch.setattr("core.orchestrator.latest_price", lambda symbol, fallback=None: fallback)
+    monkeypatch.setattr(
+        "core.orchestrator.live_quote",
+        lambda symbol: {"price": None, "stale": True, "price_age_seconds": None, "source": None},
+    )
     bot = EnsembleTrendBot(Config(), allocated_equity=9600, trading_mode="paper")
     bot.equity = 8000
     bot.weights = {"BTCUSDT": -0.175}

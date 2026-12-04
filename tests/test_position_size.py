@@ -59,13 +59,18 @@ def test_live_shorts_are_half_size_dollars_not_coin_weights():
     assert within_caps(0.35 * EQUITY, EQUITY, PER_COIN, short=False, short_scale=SHORT_SCALE)
 
 
-def test_status_reports_coin_amounts_and_marks_a_short_loss(monkeypatch):
-    def prices(symbol, fallback=None):
-        if symbol == "BTCUSDT":
-            return 70000.0
-        return LIVE_PRICES.get(symbol, fallback)
+def _quote(symbol, price):
+    return {"price": price, "stale": False, "price_age_seconds": 1, "source": "test"}
 
-    monkeypatch.setattr("core.orchestrator.latest_price", prices)
+
+def test_status_reports_coin_amounts_and_marks_a_short_loss(monkeypatch):
+    def prices(symbol):
+        key = symbol if str(symbol).endswith("USDT") else f"{symbol}USDT"
+        if key == "BTCUSDT":
+            return _quote(symbol, 70000.0)
+        return _quote(symbol, LIVE_PRICES.get(key))
+
+    monkeypatch.setattr("core.orchestrator.live_quote", prices)
     bot = SimpleNamespace(
         running=False,
         config=Config(),

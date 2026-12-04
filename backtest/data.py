@@ -112,14 +112,159 @@ def frame_from_rows(rows: list[dict], start: str | None = None, end: str | None 
     }
 
 
-def ensure_cache(symbols: dict[str, str] | None = None, refresh: bool = False) -> dict[str, list[dict]]:
-    """Load cached daily candles, downloading any symbol that is missing."""
+def merge_daily(rows: list[dict], extra: list[dict]) -> list[dict]:
+    """One row per date. A later row replaces an older one for the same day."""
+    by_date = {row["date"]: row for row in rows}
+    for row in extra:
+        by_date[row["date"]] = row
+    return [by_date[day] for day in sorted(by_date)]
+
+
+def extend_recent(
+    symbol: str,
+    rows: list[dict],
+    today: str | None = None,
+    fetch=None,
+) -> list[dict]:
+    """Append completed daily bars after the cache. A failed fetch keeps the old rows.
+
+    Today's candle is still forming, so it is left out. The 200-day average then
+    uses the newest finished close, not a price from the day the file was saved.
+    """
+    if not rows:
+        return rows
+    day = today or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    last = str(rows[-1]["date"])
+    if last >= day:
+        return rows
+    loader = fetch or fetch_recent_daily
+    try:
+        extra = loader(symbol, last) or []
+    except Exception:
+        return rows
+    fresh = [row for row in extra if str(row.get("date") or "") > last and str(row.get("date") or "") < day]
+    if not fresh:
+        return rows
+    return merge_daily(rows, fresh)
+
+
+def fetch_recent_daily(symbol: str, start: str) -> list[dict]:
+    """Newest daily bars. Binance first, then Hyperliquid, then Coinbase."""
+    try:
+        rows = fetch_daily(symbol, start)
+        if rows:
+            return rows
+    except Exception:
+        pass
+    coin = symbol[:-4] if symbol.endswith("USDT") else symbol
+    try:
+        rows = _hyperliquid_daily(coin, start)
+        if rows:
+            return rows
+    except Exception:
+        pass
+    try:
+        return _coinbase_daily(coin, start)
+    except Exception:
+        return []
+
+
+def _hyperliquid_daily(coin: str, start: str) -> list[dict]:
+    end = int(datetime.now(timezone.utc).timestamp() * 1000)
+    body = {
+        "type": "candleSnapshot",
+        "req": {"coin": coin, "interval": "1d", "startTime": _ms(start), "endTime": end},
+    }
+    request = urllib.request.Request(
+        "https://api.hyperliquid.xyz/info",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "trading-system"},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        payload = json.loads(response.read().decode())
+    rows = []
+    if not isinstance(payload, list):
+        return rows
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        try:
+            stamp = int(item["t"])
+            rows.append(
+                {
+                    "date": datetime.fromtimestamp(stamp / 1000, timezone.utc).strftime("%Y-%m-%d"),
+                    "open": float(item["o"]),
+                    "high": float(item["h"]),
+                    "low": float(item["l"]),
+                    "close": float(item["c"]),
+                    "volume": float(item.get("v") or 0),
+                }
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return rows
+
+
+def _coinbase_daily(coin: str, start: str) -> list[dict]:
+    start_at = datetime.strptime(start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    query = urllib.parse.urlencode(
+        {
+            "granularity": 86400,
+            "start": start_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    )
+    request = urllib.request.Request(
+        f"https://api.exchange.coinbase.com/products/{coin}-USD/candles?{query}",
+        headers={"User-Agent": "trading-system", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        payload = json.loads(response.read().decode())
+    rows = []
+    if not isinstance(payload, list):
+        return rows
+    for item in payload:
+        if not isinstance(item, (list, tuple)) or len(item) < 6:
+            continue
+        try:
+            stamp = int(item[0])
+            rows.append(
+                {
+                    "date": datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d"),
+                    "open": float(item[3]),
+                    "high": float(item[2]),
+                    "low": float(item[1]),
+                    "close": float(item[4]),
+                    "volume": float(item[5]),
+                }
+            )
+        except (TypeError, ValueError):
+            continue
+    return rows
+
+
+def ensure_cache(
+    symbols: dict[str, str] | None = None,
+    refresh: bool = False,
+    catch_up: bool = False,
+) -> dict[str, list[dict]]:
+    """Load cached daily candles, downloading any symbol that is missing.
+
+    catch_up appends completed days after the saved file. Backtests leave it
+    off so a saved run keeps the same history.
+    """
     wanted = symbols or STARTS
     loaded = {}
     for symbol, start in wanted.items():
         path = cache_path(symbol)
         if path.exists() and not refresh:
-            loaded[symbol] = load_csv(symbol)
+            rows = load_csv(symbol)
+            if catch_up:
+                extended = extend_recent(symbol, rows)
+                if extended and (not rows or extended[-1]["date"] != rows[-1]["date"]):
+                    save_csv(symbol, extended)
+                    rows = extended
+            loaded[symbol] = rows
             continue
         rows = fetch_daily(symbol, start)
         if not rows:
