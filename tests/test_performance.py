@@ -156,6 +156,32 @@ def test_dashboard_reads_real_allocation_and_closed_trades():
     trend = next(bot for bot in page["bots"] if bot["key"] == "ensemble_trend")
     assert trend["total_pnl"] == 25
     assert trend["win_rate_pct"] == 100.0
+
+    orchestrator.store.append_trade_events([
+        {
+            "event_key": "hyperliquid|BTC|close|2026-12-01T00:00:00Z|trend",
+            "recorded_at": "2026-12-01T00:00:00Z",
+            "bot": "hyperliquid",
+            "symbol": "BTC",
+            "side": "short",
+            "action": "close",
+            "amount": 0.01,
+            "price": 100,
+            "notional_usd": 100,
+            "realized_pnl": 40,
+            "reason": "stop",
+            "backfilled": False,
+        }
+    ])
+    logged = orchestrator.get_performance()
+    desk = next(bot for bot in logged["bots"] if bot["key"] == "hyperliquid")
+    assert desk["trade_count"] == 1
+    assert desk["total_pnl"] == 40
+    month = next(row for row in logged["calendar"]["rows"] if row["key"] == "hyperliquid")
+    assert month["months"][11] == 40
+    assert orchestrator.get_status()["calendar"]["rows"]
+    status_month = next(row for row in orchestrator.get_status()["calendar"]["rows"] if row["key"] == "hyperliquid")
+    assert status_month["months"][11] == 40
     assert page["risk_guard"]["state"] == "normal"
     assert "Performance" in DASHBOARD_HTML
     assert "Risk mode: Moderate" in DASHBOARD_HTML

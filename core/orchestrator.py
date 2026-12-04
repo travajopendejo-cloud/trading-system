@@ -566,24 +566,35 @@ class Orchestrator:
             for row in self.allocation_rows()
         ]
 
-    def get_performance(self) -> dict:
-        """Closed-trade results for the performance page."""
-        rows = self.allocation_rows()
-        grouped: dict[str, list[dict]] = {row["key"]: [] for row in rows}
+    def _closed_for_reports(self) -> list[dict]:
+        """Closed paper results from the trade log, plus any older in-memory trades."""
         combined: list[dict] = []
 
         def add(bot: str, symbol: str, pnl: float, closed_at) -> None:
             if hasattr(closed_at, "isoformat"):
                 closed_at = closed_at.isoformat()
-            item = {
-                "bot": bot,
-                "symbol": symbol,
-                "pnl": float(pnl),
-                "closed_at": closed_at or "",
-            }
-            combined.append(item)
-            grouped.setdefault(bot, []).append(item)
+            stamp = str(closed_at or "")
+            amount = float(pnl)
+            for existing in combined:
+                if (
+                    existing["bot"] == bot
+                    and existing["symbol"] == symbol
+                    and abs(existing["pnl"] - amount) < 0.05
+                    and existing["closed_at"][:16] == stamp[:16]
+                ):
+                    return
+            combined.append({"bot": bot, "symbol": symbol, "pnl": amount, "closed_at": stamp})
 
+        if self.store is not None:
+            try:
+                for event in self.store.trade_events():
+                    if event.get("action") not in ("close", "reduce"):
+                        continue
+                    if event.get("realized_pnl") is None:
+                        continue
+                    add(str(event.get("bot") or ""), str(event.get("symbol") or ""), float(event["realized_pnl"]), event.get("recorded_at"))
+            except Exception as exc:
+                logger.warning("trade_log_performance_failed", error=str(exc))
         if self.risk:
             for trade in list(self.risk.closed_trades):
                 add(trade.bot_name, trade.symbol, trade.pnl, trade.closed_at)
@@ -594,8 +605,33 @@ class Orchestrator:
                     add("meme_sniper", trade.symbol, trade.pnl, trade.closed_at)
             except Exception as exc:
                 logger.warning("meme_sniper_performance_failed", error=str(exc))
+        return combined
+
+    def _bot_unrealized(self, bot: Any) -> float:
+        equity = float(getattr(bot, "allocated_equity", 0) or getattr(bot, "equity", 0) or 0)
+        total = 0.0
+        marks = getattr(bot, "last_prices", {}) or {}
+        for symbol, weight in (getattr(bot, "weights", {}) or {}).items():
+            if abs(weight) <= 1e-9 or equity <= 0:
+                continue
+            mark = latest_price(symbol, marks.get(symbol))
+            if not mark or mark <= 0:
+                continue
+            entry = (getattr(bot, "entry_prices", {}) or {}).get(symbol) or mark
+            sized = coin_position(weight, equity, entry)
+            total += unrealized_pnl(sized["amount"], entry, mark)
+        return total
+
+    def get_performance(self) -> dict:
+        """Closed-trade results for the performance page."""
+        rows = self.allocation_rows()
+        grouped: dict[str, list[dict]] = {row["key"]: [] for row in rows}
+        combined = self._closed_for_reports()
+        for item in combined:
+            grouped.setdefault(item["bot"], []).append(item)
 
         starts = {row["key"]: float(row["usd"]) for row in rows}
+        service = getattr(self, "meme_sniper", None)
         if service is not None:
             try:
                 starts["meme_sniper"] = float(service.sniper.risk.initial_capital)
@@ -612,7 +648,26 @@ class Orchestrator:
             report["key"] = row["key"]
             report["allocation_pct"] = round(float(row["pct"]), 1)
             bots.append(report)
+        desk = getattr(self, "hyperliquid", None)
+        if desk is not None and (desk.positions or desk.closed or abs(desk.cash - desk.initial) > 0.01):
+            for report in bots:
+                if report["key"] != "hyperliquid":
+                    continue
+                equity = desk.mark_equity()
+                report["equity"] = round(equity, 2)
+                report["total_pnl"] = round(equity - float(report["starting_equity"]), 2)
+        for report in bots:
+            bot = self.bots.get(report["key"])
+            if bot is None or report["key"] == "hyperliquid":
+                continue
+            extra = self._bot_unrealized(bot)
+            if extra:
+                report["equity"] = round(float(report["equity"]) + extra, 2)
+                report["total_pnl"] = round(float(report["equity"]) - float(report["starting_equity"]), 2)
         portfolio = summarize("Whole portfolio", self.initial_equity, combined)
+        marked = self.initial_equity + sum(float(report["equity"]) - float(report["starting_equity"]) for report in bots)
+        portfolio["equity"] = round(marked, 2)
+        portfolio["total_pnl"] = round(marked - self.initial_equity, 2)
         sniper_pct = next((row["pct"] for row in rows if row["key"] == "meme_sniper"), 0.0)
         from backtest.harness import load_report
 
@@ -658,33 +713,8 @@ class Orchestrator:
         return judge_drift(live, expected, len(points))
 
     def _calendar(self) -> dict:
-        trades = []
-        if self.risk:
-            for trade in self.risk.closed_trades:
-                closed = trade.closed_at
-                trades.append(
-                    {
-                        "bot": trade.bot_name,
-                        "pnl": trade.pnl,
-                        "closed_at": closed.isoformat() if hasattr(closed, "isoformat") else closed,
-                    }
-                )
-        service = getattr(self, "meme_sniper", None)
-        if service is not None:
-            try:
-                for trade in service.sniper.risk.closed_trades:
-                    closed = trade.closed_at
-                    trades.append(
-                        {
-                            "bot": "meme_sniper",
-                            "pnl": trade.pnl,
-                            "closed_at": closed.isoformat() if hasattr(closed, "isoformat") else closed,
-                        }
-                    )
-            except Exception as exc:
-                logger.warning("meme_sniper_calendar_failed", error=str(exc))
         bots = [(row["key"], row["name"]) for row in self.allocation_rows()]
-        return calendar_pnl(trades, bots=bots)
+        return calendar_pnl(self._closed_for_reports(), bots=bots)
 
     def _sniper_status(self) -> dict[str, Any]:
         summary: dict[str, Any] = {
