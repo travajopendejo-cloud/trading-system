@@ -14,7 +14,7 @@ from meme_sniper.core.settings import describe_rpc
 
 logger = logging.getLogger(__name__)
 
-POLL_SECONDS = 3.0
+POLL_SECONDS = 60.0
 
 
 def ws_url_for(http_url: str) -> str:

@@ -134,7 +134,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <div class="card" id="copy-test" style="margin-bottom: 16px;">
     <h2>Paper copy test</h2>
     <div id="copy-test-body" style="color:var(--muted)">Loading…</div>
-    <p class="refresh">This is a measurement only. It does not copy with the live wallet switch, and it does not spend the sniper's $200. Each try is $10 from a separate $100 paper bucket. The public Solana RPC is often slow or rate-limited, so a dropped socket falls back to a 3 second poll.</p>
+    <p class="refresh">This is a measurement only. It does not copy with the live wallet switch, and it does not spend the sniper's $200. Each try is $10 from a separate $100 paper bucket. The public Solana RPC is often slow or rate-limited, so a dropped socket falls back to a 60 second poll.</p>
   </div>
 
   <div class="card" id="desk-results" style="margin-bottom: 16px;">
@@ -222,19 +222,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <p class="refresh">Auto-refreshes every 3s · <span id="last-update"></span></p>
+  <p class="refresh">Refreshes every 45s, and pauses while this tab is hidden · <span id="last-update"></span></p>
 
   <script>
-    async function fetchStatus() {
-      try {
-        const res = await fetch('/api/status');
-        const data = await res.json();
-        render(data);
-      } catch (e) {
-        console.error('Status fetch error:', e);
-      }
-    }
-
     function heatCell(value) {
       if (value == null) return '<td style="color:var(--muted)">·</td>';
       const bg = value > 0 ? 'rgba(34,197,94,0.38)' : value < 0 ? 'rgba(239,68,68,0.38)' : 'transparent';
@@ -511,8 +501,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       });
     }
 
-    fetchStatus();
-    setInterval(fetchStatus, 3000);
+    async function fetchStatus() {
+      if (document.hidden) return;
+      try {
+        const res = await fetch('/api/status');
+        const data = await res.json();
+        render(data);
+      } catch (e) {
+        console.error('Status fetch error:', e);
+      }
+    }
+    function armStatus() {
+      if (!document.hidden) fetchStatus();
+    }
+    armStatus();
+    setInterval(armStatus, 45000);
+    document.addEventListener('visibilitychange', armStatus);
   </script>
 </body>
 </html>

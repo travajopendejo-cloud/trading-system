@@ -31,12 +31,13 @@ risk:
 sources:
   discovery: true                # New tokens from DexScreener, and pump.fun when it answers
   wallet_copy: false             # Copying stays off. The checked wallets did not pass.
+  poll_interval_seconds: 300     # Discovery lists are large. Every five minutes is enough.
 
 # Safety-filtered scanner. It paper-trades only, on the same $200 slice.
 # Wallet copy stays off. These limits are dollar caps, not a leverage setting.
 scanner:
   enabled: true
-  interval_seconds: 180
+  interval_seconds: 600
   max_position_usd: 25
   max_open_positions: 5
   reentry_hours: 24

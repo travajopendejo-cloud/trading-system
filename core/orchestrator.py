@@ -8,6 +8,7 @@ from typing import Any, Dict
 import structlog
 
 from core.bounds import rss_mb
+from core.outbound import report as outbound_report
 from core.config import GlobalConfig, load_bot_config, get_settings
 from core.mock_exchange import MockExchangeClient
 from core.risk import RiskManager
@@ -407,6 +408,7 @@ class Orchestrator:
             "last_heartbeat": self.store.last_heartbeat(),
             "trade_log": self.trade_log(limit=200),
             "rss_mb": rss_mb(),
+            "outbound": outbound_report(),
         }
 
     def trade_log(self, limit: int | None = None) -> list[dict]:

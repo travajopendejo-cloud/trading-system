@@ -88,6 +88,21 @@ def _calendar_row(label: str, key: str, slot: dict[str, Any] | None) -> dict[str
     }
 
 
+def downsample(points: list, limit: int = 200) -> list:
+    """Keep the first and last point and spread the rest out. Caps a long curve."""
+    if limit < 2 or len(points) <= limit:
+        return points
+    picked = []
+    last_index = -1
+    for step in range(limit):
+        index = round(step * (len(points) - 1) / (limit - 1))
+        if index == last_index:
+            continue
+        picked.append(points[index])
+        last_index = index
+    return picked
+
+
 def summarize(name: str, starting_equity: float, trades: list[dict[str, Any]]) -> dict[str, Any]:
     """Win rate, profit, drawdown, and an equity curve from closed trades."""
     ordered = sorted(trades, key=lambda trade: str(trade.get("closed_at") or ""))
@@ -137,7 +152,7 @@ def summarize(name: str, starting_equity: float, trades: list[dict[str, Any]]) -
             for trade in worst
             if float(trade.get("pnl") or 0) < 0
         ][:3],
-        "equity_curve": curve[-300:],
+        "equity_curve": downsample(curve, 200),
     }
 
 
@@ -406,16 +421,30 @@ PERFORMANCE_HTML = r"""<!DOCTYPE html>
         ${(data.bots || []).map(block).join('')}`;
     }
 
-    async function load() {
+    let saved = null;
+    async function load(full) {
+      if (document.hidden) return;
       try {
-        const res = await fetch('/api/performance');
-        render(await res.json());
+        const url = full || !saved ? '/api/performance' : '/api/performance?live=1';
+        const data = await (await fetch(url)).json();
+        if (saved) {
+          data.backtests = data.backtests || saved.backtests;
+          data.backtest_note = data.backtest_note || saved.backtest_note;
+          data.leverage_comparison = data.leverage_comparison || saved.leverage_comparison;
+          data.shorts_comparison = data.shorts_comparison || saved.shorts_comparison;
+        }
+        saved = data;
+        render(data);
       } catch (err) {
         document.getElementById('root').innerHTML = '<p class="hint">Could not load performance.</p>';
       }
     }
-    load();
-    setInterval(load, 5000);
+    function arm() {
+      if (!document.hidden) load(false);
+    }
+    load(true);
+    setInterval(arm, 45000);
+    document.addEventListener('visibilitychange', arm);
   </script>
 </body>
 </html>

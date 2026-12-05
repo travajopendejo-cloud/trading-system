@@ -420,16 +420,18 @@ class StateStore:
         if not self.enabled:
             rows = list(self._memory.get("trade_events", {}).values())
         else:
-            with self._lock:
-                fetched = self._fetchall(
-                    """
+            sql = """
                     SELECT event_key, recorded_at, bot, symbol, side, action, amount, price,
                            notional_usd, realized_pnl, reason, backfilled
                     FROM trade_events
                     ORDER BY recorded_at DESC, event_key DESC
-                    """,
-                    (),
-                )
+                    """
+            params: tuple = ()
+            if limit is not None:
+                sql += " LIMIT ?"
+                params = (int(limit),)
+            with self._lock:
+                fetched = self._fetchall(sql, params)
             rows = []
             for row in fetched:
                 item = dict(row) if isinstance(row, sqlite3.Row) else {
@@ -480,7 +482,14 @@ class StateStore:
 
     def _fetchall(self, sql: str, params: tuple):
         sql = self._translate(sql)
-        return self._conn.execute(sql, params).fetchall()
+        rows = self._conn.execute(sql, params).fetchall()
+        try:
+            from core.outbound import note
+
+            note("database://query", len(str(rows)))
+        except Exception:
+            pass
+        return rows
 
     def _commit(self) -> None:
         self._conn.commit()

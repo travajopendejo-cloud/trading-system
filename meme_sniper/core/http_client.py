@@ -46,8 +46,9 @@ class HttpJson:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                body = response.read()
+            from core.outbound import read_http
+
+            body = read_http(request, self.timeout)
         except urllib.error.HTTPError as exc:
             # Do not chain the original error: its text can contain the request URL,
             # and a Helius URL includes the API key.
