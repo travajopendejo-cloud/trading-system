@@ -79,6 +79,10 @@ class TokenDiscovery:
         if token is None or token.price <= 0:
             return None
         self._price_cache[mint] = (now, token.price)
+        if len(self._price_cache) > 200:
+            from core.bounds import trim_oldest
+
+            trim_oldest(self._price_cache, 200, lambda key: self._price_cache[key][0])
         return token.price
 
     async def _candidate_mints(self) -> list[str]:

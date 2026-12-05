@@ -143,6 +143,33 @@ def quote(symbol: str) -> dict:
     }
 
 
+def export_marks() -> dict:
+    """The last good prices, so a restart does not have to use the entry."""
+    coins = {}
+    for coin, row in _BOOK.items():
+        coins[coin] = {"price": row["price"], "at": row["at"], "source": row.get("source")}
+    return {"coins": coins}
+
+
+def restore_marks(payload: dict | None) -> None:
+    """Load saved marks as stale until the next successful fetch."""
+    global _FRESH
+    if not isinstance(payload, dict):
+        return
+    for coin, row in (payload.get("coins") or {}).items():
+        if coin not in COINS or not isinstance(row, dict):
+            continue
+        try:
+            price = float(row.get("price") or 0)
+            stamp = float(row.get("at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0 or stamp <= 0:
+            continue
+        _BOOK[coin] = {"price": price, "at": stamp, "source": row.get("source") or "saved"}
+    _FRESH = set()
+
+
 def latest_price(symbol: str, fallback: float | None = None) -> float | None:
     """The live mark only. The fallback argument is ignored on purpose."""
     del fallback

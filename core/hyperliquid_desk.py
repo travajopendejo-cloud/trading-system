@@ -318,7 +318,7 @@ class HyperliquidDesk:
                             "req": {"coin": coin, "interval": "1h", "startTime": start, "endTime": end},
                         }
                     )
-                    fetched[coin] = parse_candles(payload)
+                    fetched[coin] = parse_candles(payload)[-300:]
                 except Exception as exc:
                     logger.info("Hyperliquid candles unavailable for %s: %s", coin, exc)
             if fetched:
@@ -565,29 +565,9 @@ class HyperliquidDesk:
         self.short_realized = float(saved.get("short_realized", 0))
         self.research_paused = bool(saved.get("research_paused", False))
         self.probation = bool(saved.get("probation", False))
-        self._apply_saved_research()
         self.fees_paid = float(saved.get("fees_paid", 0))
         self.funding_paid = float(saved.get("funding_paid", 0))
-        self.closed = list(saved.get("closed") or [])
-
-    def _apply_saved_research(self) -> None:
-        """A book paused only for a small sample goes back to probation on startup."""
-        from core.hyperliquid_research import mode_from_result
-
-        store = self.store_getter() if self.store_getter else None
-        if store is None:
-            return
-        saved = store.load_blob("hyperliquid_research")
-        mode = mode_from_result(saved if isinstance(saved, dict) else None)
-        if mode is None:
-            return
-        self.research_paused = mode == "paused"
-        self.probation = mode == "probation"
-        if isinstance(saved, dict) and saved.get("mode") != mode:
-            saved = dict(saved)
-            saved["mode"] = mode
-            store.save_blob("hyperliquid_research", saved)
-        self._persist()
+        self.closed = list(saved.get("closed") or [])[-200:]
         if isinstance(saved.get("params"), dict):
             self.params.update(saved["params"])
         self.positions = {}
@@ -606,6 +586,26 @@ class HyperliquidDesk:
                 "opened_at": datetime.fromisoformat(row["opened_at"]),
                 "funded_at": datetime.fromisoformat(row.get("funded_at") or row["opened_at"]),
             }
+        self._apply_saved_research()
+        self._persist()
+
+    def _apply_saved_research(self) -> None:
+        """A book paused only for a small sample goes back to probation on startup."""
+        from core.hyperliquid_research import mode_from_result
+
+        store = self.store_getter() if self.store_getter else None
+        if store is None:
+            return
+        saved = store.load_blob("hyperliquid_research")
+        mode = mode_from_result(saved if isinstance(saved, dict) else None)
+        if mode is None:
+            return
+        self.research_paused = mode == "paused"
+        self.probation = mode == "probation"
+        if isinstance(saved, dict) and saved.get("mode") != mode:
+            saved = dict(saved)
+            saved["mode"] = mode
+            store.save_blob("hyperliquid_research", saved)
 
 
 def _hours(count: int):

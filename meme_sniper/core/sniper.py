@@ -179,7 +179,7 @@ class MemeSniper:
         finally:
             self.executor.cost_rate = saved
         if position is not None:
-            self.scanner_recent[token.address or token.symbol] = now or datetime.now(timezone.utc)
+            self._remember_scan(token.address or token.symbol, now or datetime.now(timezone.utc))
             position.stop_loss = position.entry_price * (1.0 - self.scanner_stop_pct)
         return position
 
@@ -233,7 +233,14 @@ class MemeSniper:
             self._exit_all(key, price, reason, moment)
         finally:
             self.executor.cost_rate = saved
+        self._remember_scan(key, moment)
+
+    def _remember_scan(self, key: str, moment: datetime) -> None:
         self.scanner_recent[key] = moment
+        if len(self.scanner_recent) > 300:
+            from core.bounds import trim_oldest
+
+            trim_oldest(self.scanner_recent, 300, lambda item: self.scanner_recent[item])
 
     def note_rejection(self, symbol: str, reason: str) -> None:
         self.rejections.append(
