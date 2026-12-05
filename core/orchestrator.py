@@ -314,6 +314,7 @@ class Orchestrator:
 
     def get_status(self) -> dict[str, Any]:
         """Return current system status for the dashboard API."""
+        self._ensure_runtime_state()
         bots_info = []
         for name, bot in self.bots.items():
             status = "stopped"
