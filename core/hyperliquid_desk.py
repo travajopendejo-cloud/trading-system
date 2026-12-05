@@ -188,7 +188,10 @@ class HyperliquidDesk:
         self.funding_paid = 0.0
         self.closed: list[dict] = []
         self.research_paused = False
+        self.risk_paused = False
         self.probation = False
+        self.brake_baseline: float | None = None
+        self.brake_baseline_set_at: str | None = None
         self.params = {
             "trend_lookback": TREND_LOOKBACK,
             "revert_lookback": REVERT_LOOKBACK,
@@ -207,11 +210,29 @@ class HyperliquidDesk:
 
     @property
     def mode(self) -> str:
-        if self.research_paused:
+        if self.risk_paused or self.research_paused:
             return "paused"
         if self.probation:
             return "probation"
         return "active"
+
+    @property
+    def pause_level(self) -> float | None:
+        if self.brake_baseline is None:
+            return None
+        return round(float(self.brake_baseline) * 0.85, 2)
+
+    def apply_research_mode(self, mode: str) -> None:
+        """Research may put the book on probation. It cannot lift a drawdown pause."""
+        if mode == "probation":
+            self.research_paused = False
+            self.probation = True
+        elif mode == "paused":
+            self.research_paused = True
+            self.probation = False
+        else:
+            self.research_paused = False
+            self.probation = False
 
     def mark_equity(self, quotes: dict[str, dict] | None = None) -> float:
         marks = self.last_quotes if quotes is None else quotes
@@ -244,12 +265,12 @@ class HyperliquidDesk:
             scale = float(self.guard.exposure_scale("hyperliquid"))
         self._apply_funding(quotes, now)
         self._exit_risk(quotes, now)
-        self._sync_guard(quotes)
-        if self.research_paused or (self.guard is not None and self.guard.exposure_scale("hyperliquid") == 0):
+        self._sync_guard(quotes, now)
+        if self.risk_paused or self.research_paused or (self.guard is not None and self.guard.exposure_scale("hyperliquid") == 0):
             self._flatten(quotes, now, "paused")
         elif scale > 0 and candles:
             self._open_signals(quotes, candles, scale, now)
-        self._sync_guard(quotes)
+        self._sync_guard(quotes, now)
         self._persist()
 
     def adopt_quotes(self, quote_fn) -> None:
@@ -301,7 +322,7 @@ class HyperliquidDesk:
             except (TypeError, ValueError):
                 pass
         if self.quotes_stale or not self.last_quotes:
-            self._sync_guard(self.last_quotes)
+            self._sync_guard(self.last_quotes, moment)
             self._persist()
             return
         quotes = self.last_quotes
@@ -343,11 +364,12 @@ class HyperliquidDesk:
 
     def status(self, quotes: dict[str, dict] | None = None) -> dict[str, Any]:
         marks = self.last_quotes if quotes is None else quotes
+        self._sync_guard(marks)
         long_pnl, short_pnl = self.side_pnl(marks)
         equity = self.mark_equity(marks)
-        paused = False
-        if self.guard is not None:
-            paused = "hyperliquid" in self.guard.paused_bots
+        paused = self.risk_paused or self.research_paused
+        if self.guard is not None and "hyperliquid" in self.guard.paused_bots:
+            paused = True
         now = datetime.now(timezone.utc)
         rows = []
         for coin, position in self.positions.items():
@@ -387,8 +409,11 @@ class HyperliquidDesk:
             "fees_paid": round(self.fees_paid, 4),
             "funding_paid": round(self.funding_paid, 4),
             "closed_trades": len(self.closed),
-            "paused": paused or self.research_paused,
+            "paused": paused,
             "mode": self.mode,
+            "brake_baseline": None if self.brake_baseline is None else round(float(self.brake_baseline), 2),
+            "brake_baseline_set_at": self.brake_baseline_set_at,
+            "pause_level": self.pause_level,
             "prices_stale": any(row["stale"] for row in rows),
             "max_leverage": MAX_LEVERAGE,
             "positions": rows,
@@ -494,9 +519,44 @@ class HyperliquidDesk:
         self._log(coin, position, "close", price, gain, now, reason)
         self.positions.pop(coin, None)
 
-    def _sync_guard(self, quotes: dict[str, dict]) -> None:
-        if self.guard is not None:
-            self.guard.update_bot("hyperliquid", self.mark_equity(quotes))
+    def _marks_ready(self, quotes: dict[str, dict]) -> bool:
+        for coin in self.positions:
+            if not (quotes.get(coin) or {}).get("mid"):
+                return False
+        return True
+
+    def _sync_guard(self, quotes: dict[str, dict], now: datetime | None = None) -> None:
+        """15% desk brake from the saved baseline. Checked in probation and after a restart."""
+        if not self._marks_ready(quotes):
+            return
+        equity = self.mark_equity(quotes)
+        if equity <= 0:
+            return
+        moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        if self.brake_baseline is None:
+            self.brake_baseline = round(float(equity), 2)
+            self.brake_baseline_set_at = moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.risk_paused = False
+            if self.guard is not None:
+                self.guard.paused_bots.discard("hyperliquid")
+            self._pin_guard(equity)
+            self._persist()
+            return
+        if not self.risk_paused and equity <= float(self.brake_baseline) * 0.85:
+            self.risk_paused = True
+            self._persist()
+        self._pin_guard(equity)
+
+    def _pin_guard(self, equity: float) -> None:
+        """The desk peak is the baseline, not whatever equity the process first saw."""
+        if self.guard is None or self.brake_baseline is None:
+            return
+        self.guard.bot_equity["hyperliquid"] = float(equity)
+        self.guard.bot_peak["hyperliquid"] = float(self.brake_baseline)
+        if self.risk_paused:
+            self.guard.paused_bots.add("hyperliquid")
 
     def _log(self, coin: str, position: dict, action: str, price: float, pnl: float | None, now: datetime, reason: str = "") -> None:
         store = self.store_getter() if self.store_getter else None
@@ -542,7 +602,10 @@ class HyperliquidDesk:
                 "short_realized": self.short_realized,
                 "params": self.params,
                 "research_paused": self.research_paused,
+                "risk_paused": self.risk_paused,
                 "probation": self.probation,
+                "brake_baseline": self.brake_baseline,
+                "brake_baseline_set_at": self.brake_baseline_set_at,
                 "fees_paid": self.fees_paid,
                 "funding_paid": self.funding_paid,
                 "closed": self.closed,
@@ -564,7 +627,11 @@ class HyperliquidDesk:
         self.long_realized = float(saved.get("long_realized", 0))
         self.short_realized = float(saved.get("short_realized", 0))
         self.research_paused = bool(saved.get("research_paused", False))
+        self.risk_paused = bool(saved.get("risk_paused", False))
         self.probation = bool(saved.get("probation", False))
+        if saved.get("brake_baseline") is not None:
+            self.brake_baseline = float(saved["brake_baseline"])
+        self.brake_baseline_set_at = saved.get("brake_baseline_set_at")
         self.fees_paid = float(saved.get("fees_paid", 0))
         self.funding_paid = float(saved.get("funding_paid", 0))
         self.closed = list(saved.get("closed") or [])[-200:]
@@ -600,8 +667,7 @@ class HyperliquidDesk:
         mode = mode_from_result(saved if isinstance(saved, dict) else None)
         if mode is None:
             return
-        self.research_paused = mode == "paused"
-        self.probation = mode == "probation"
+        self.apply_research_mode(mode)
         if isinstance(saved, dict) and saved.get("mode") != mode:
             saved = dict(saved)
             saved["mode"] = mode

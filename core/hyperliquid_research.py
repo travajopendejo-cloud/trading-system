@@ -139,18 +139,14 @@ def maybe_run(desk: HyperliquidDesk, now: datetime | None = None, candles: dict 
     result["mode"] = mode or "active"
     if result["switched"]:
         desk.params = dict(result["chosen"])
-        desk.research_paused = False
-        desk.probation = False
+        desk.apply_research_mode("active")
         result["mode"] = "active"
     elif mode == "probation":
-        desk.research_paused = False
-        desk.probation = True
+        desk.apply_research_mode("probation")
     elif mode == "paused":
-        desk.research_paused = True
-        desk.probation = False
+        desk.apply_research_mode("paused")
     else:
-        desk.research_paused = False
-        desk.probation = False
+        desk.apply_research_mode("active")
     desk._persist()
     if store is not None:
         store.save_blob("hyperliquid_research", result)
