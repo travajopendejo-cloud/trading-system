@@ -29,13 +29,21 @@ REVERT_STOP = 0.03
 
 
 def post_info(body: dict, timeout: float = 8.0) -> Any:
-    request = urllib.request.Request(
-        INFO_URL,
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "User-Agent": "trading-system"},
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode())
+    from core.outbound import post_json
+
+    return post_json(INFO_URL, body, timeout=timeout)
+
+
+def candle_start_ms(existing: list, end_ms: int) -> int:
+    """Ask only for bars after the last one we stored. A cold book gets ten days."""
+    if existing:
+        try:
+            last = int(existing[-1].get("t") or 0)
+        except (TypeError, ValueError):
+            last = 0
+        if last > 0:
+            return last + 1
+    return int(end_ms) - 240 * 3600 * 1000
 
 
 def parse_contexts(payload: Any) -> dict[str, dict[str, float]]:
@@ -201,6 +209,8 @@ class HyperliquidDesk:
         self.candles: dict[str, list[dict]] = {}
         self.last_quotes: dict[str, dict] = {}
         self.quotes_stale = False
+        self._funding: dict[str, dict] = {}
+        self._last_funding_at: datetime | None = None
         self._loaded = False
         self._last_candle_pull: datetime | None = None
 
@@ -305,10 +315,17 @@ class HyperliquidDesk:
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=timezone.utc)
         contexts: dict[str, dict] = {}
-        try:
-            contexts = parse_contexts(post_info({"type": "metaAndAssetCtxs"}))
-        except Exception as exc:
-            logger.info("Hyperliquid funding unavailable: %s", exc)
+        funding_due = self._last_funding_at is None or (moment - self._last_funding_at).total_seconds() >= 3600
+        if funding_due:
+            try:
+                contexts = parse_contexts(post_info({"type": "metaAndAssetCtxs"}))
+                self._funding = contexts
+                self._last_funding_at = moment
+            except Exception as exc:
+                logger.info("Hyperliquid funding unavailable: %s", exc)
+                contexts = dict(getattr(self, "_funding", {}) or {})
+        else:
+            contexts = dict(getattr(self, "_funding", {}) or {})
         from core.live_prices import quote, refresh
 
         refresh(force=True)
@@ -329,19 +346,32 @@ class HyperliquidDesk:
         candles = self.candles
         if self._last_candle_pull is None or (moment - self._last_candle_pull).total_seconds() >= 3600:
             fetched: dict[str, list[dict]] = {}
-            start = int(moment.timestamp() * 1000) - 240 * 3600 * 1000
             end = int(moment.timestamp() * 1000)
             for coin in COINS:
                 try:
                     payload = post_info(
                         {
                             "type": "candleSnapshot",
-                            "req": {"coin": coin, "interval": "1h", "startTime": start, "endTime": end},
+                            "req": {
+                                "coin": coin,
+                                "interval": "1h",
+                                "startTime": candle_start_ms(self.candles.get(coin) or [], end),
+                                "endTime": end,
+                            },
                         }
                     )
-                    fetched[coin] = parse_candles(payload)[-300:]
+                    fresh = parse_candles(payload)
+                    by_time = {int(bar["t"]): bar for bar in (self.candles.get(coin) or []) if bar.get("t") is not None}
+                    for bar in fresh:
+                        try:
+                            by_time[int(bar["t"])] = bar
+                        except (TypeError, ValueError):
+                            continue
+                    fetched[coin] = [by_time[stamp] for stamp in sorted(by_time)][-300:]
                 except Exception as exc:
                     logger.info("Hyperliquid candles unavailable for %s: %s", coin, exc)
+                    if self.candles.get(coin):
+                        fetched[coin] = self.candles[coin]
             if fetched:
                 self.candles = fetched
                 candles = fetched

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -268,7 +269,7 @@ class MemeScanner:
         section = (config or {}).get("scanner") or {}
         self.http = http
         self.enabled = bool(section.get("enabled", True))
-        self.interval_seconds = max(60.0, float(section.get("interval_seconds", 180)))
+        self.interval_seconds = max(60.0, float(section.get("interval_seconds", 600)))
         self.max_lookups = max(1, int(section.get("max_lookups", 4)))
         self.fetch_attempts = max(1, int(section.get("fetch_attempts", 3)))
         self.include_eth_base = bool(section.get("include_eth_base", False))
@@ -280,6 +281,7 @@ class MemeScanner:
             "max_volume_to_liquidity": float(section.get("max_volume_to_liquidity", 20)),
         }
         self._last_mints: list[str] = []
+        self._reports: dict[str, tuple[float, dict]] = {}
 
     async def poll(self) -> ScanResult:
         result = ScanResult()
@@ -405,12 +407,23 @@ class MemeScanner:
         return None
 
     async def _safety_report(self, mint: str) -> dict | None:
-        """The full report has mint and freeze authority. The summary does not."""
+        """The full report has mint and freeze authority. The summary does not.
+
+        A mint we already checked is not downloaded again for six hours.
+        """
+        cached = self._reports.get(mint)
+        if cached and time.time() - cached[0] < 6 * 3600:
+            return cached[1]
         for url in (RUGCHECK_REPORT_URL.format(mint=mint), RUGCHECK_SUMMARY_URL.format(mint=mint)):
             try:
                 payload = await self._get_json(url)
             except (TemporaryFetchError, PermanentFetchError):
                 continue
             if isinstance(payload, dict) and ("mintAuthority" in payload or "freezeAuthority" in payload):
+                self._reports[mint] = (time.time(), payload)
+                if len(self._reports) > 200:
+                    oldest = sorted(self._reports, key=lambda key: self._reports[key][0])[:100]
+                    for key in oldest:
+                        self._reports.pop(key, None)
                 return payload
         return None

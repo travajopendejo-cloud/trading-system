@@ -16,7 +16,7 @@ COINBASE_URL = "https://api.coinbase.com/v2/prices/{pair}/spot"
 BINANCE_URL = "https://data-api.binance.vision/api/v3/ticker/price"
 
 COINS = ("BTC", "ETH", "SOL", "HYPE")
-_TTL = 15.0
+_TTL = 60.0
 _BOOK: dict[str, dict] = {}
 _FRESH: set[str] = set()
 _FETCHED_AT = 0.0
@@ -41,23 +41,37 @@ def coin_for(symbol: str) -> str | None:
     return None
 
 
+def _mid_from_book(payload: dict) -> float:
+    levels = payload.get("levels") or []
+    bids = levels[0] if len(levels) > 0 else []
+    asks = levels[1] if len(levels) > 1 else []
+    try:
+        bid = float(bids[0]["px"]) if bids else 0.0
+        ask = float(asks[0]["px"]) if asks else 0.0
+    except (KeyError, TypeError, ValueError, IndexError):
+        return 0.0
+    if bid > 0 and ask > 0:
+        return (bid + ask) / 2.0
+    return bid or ask
+
+
 def fetch_all_mids() -> dict[str, float]:
-    """Hyperliquid allMids for the four coins. Raises if the request fails."""
-    request = urllib.request.Request(
-        HL_URL,
-        data=json.dumps({"type": "allMids"}).encode(),
-        headers={"Content-Type": "application/json", "User-Agent": "trading-system"},
-    )
-    with urllib.request.urlopen(request, timeout=8) as response:
-        payload = json.loads(response.read().decode())
-    if not isinstance(payload, dict):
-        return {}
-    found = {}
+    """Hyperliquid mids for the four coins.
+
+    allMids sends every market on the exchange. A top-of-book read for each
+    coin is the same price at a small fraction of the bytes.
+    """
+    from core.outbound import post_json
+
+    found: dict[str, float] = {}
     for coin in COINS:
         try:
-            price = float(payload.get(coin) or 0)
-        except (TypeError, ValueError):
+            payload = post_json(HL_URL, {"type": "l2Book", "coin": coin}, timeout=8)
+        except Exception:
             continue
+        if not isinstance(payload, dict):
+            continue
+        price = _mid_from_book(payload)
         if price > 0:
             found[coin] = price
     return found
@@ -67,24 +81,26 @@ def fetch_fallback(coin: str) -> float | None:
     """Coinbase spot, then Binance's public ticker. None when both miss."""
     pair = f"{coin}-USD"
     try:
+        from core.outbound import read_http
+
         request = urllib.request.Request(
             COINBASE_URL.format(pair=pair),
             headers={"User-Agent": "trading-system", "Accept": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=8) as response:
-            payload = json.loads(response.read().decode())
+        payload = json.loads(read_http(request, 8).decode() or "null")
         price = float((payload.get("data") or {}).get("amount") or 0)
         if price > 0:
             return price
     except Exception:
         pass
     try:
+        from core.outbound import read_http
+
         request = urllib.request.Request(
             f"{BINANCE_URL}?symbol={coin}USDT",
             headers={"User-Agent": "trading-system", "Accept": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=8) as response:
-            payload = json.loads(response.read().decode())
+        payload = json.loads(read_http(request, 8).decode() or "null")
         price = float(payload.get("price") or 0)
         if price > 0:
             return price

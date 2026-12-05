@@ -235,7 +235,7 @@ class CopyBook:
             "feed": feed or {"mode": "starting", "connected": False},
             "limits": (
                 "Public Solana RPC often refuses or slows logsSubscribe and "
-                "getTransaction. The feed falls back to a 3 second poll and retries "
+                "getTransaction. The feed falls back to a 60 second poll and retries "
                 "the socket. A Helius key in HELIUS_API_KEY is optional and is never stored."
             ),
         }

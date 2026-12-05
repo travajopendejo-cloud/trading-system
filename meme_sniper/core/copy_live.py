@@ -70,6 +70,8 @@ class CopyTestRunner:
         self.rpc_url = solana_rpc_url()
         self.seen: set[str] = set()
         self._seen_order: list[str] = []
+        self._prices: dict[str, tuple[float, float]] = {}
+        self._tx_at: list[float] = []
         self.primed = False
         self.feed = CopyFeed(listen=self.listen, poll=self.poll)
 
@@ -134,6 +136,8 @@ class CopyTestRunner:
         self._remember(signature)
         if not self.primed:
             return
+        if not self._allow_transaction():
+            return
         try:
             tx = await self._rpc(
                 "getTransaction",
@@ -190,15 +194,38 @@ class CopyTestRunner:
                 continue
             self.book.mark(row["wallet_address"], row["token"], price, now)
 
+    def _allow_transaction(self) -> bool:
+        """At most two full transactions a minute. A busy wallet must not download every swap."""
+        import time
+
+        now = time.time()
+        self._tx_at = [stamp for stamp in self._tx_at if now - stamp < 60]
+        if len(self._tx_at) >= 2:
+            return False
+        self._tx_at.append(now)
+        return True
+
     async def _price(self, mint: str) -> float | None:
+        import time
+
+        cached = self._prices.get(mint)
+        now = time.time()
+        if cached and now - cached[0] < 60:
+            return cached[1]
         try:
             payload = await self.http.get_json(DEXSCREENER_TOKEN_URL.format(mint=mint))
         except Exception:
-            return None
+            return cached[1] if cached else None
         token = token_info_from_dexscreener(payload, mint, max_age_seconds=None)
         if token is None or token.price <= 0:
-            return None
-        return float(token.price)
+            return cached[1] if cached else None
+        price = float(token.price)
+        self._prices[mint] = (now, price)
+        if len(self._prices) > 100:
+            oldest = sorted(self._prices, key=lambda key: self._prices[key][0])[:50]
+            for key in oldest:
+                self._prices.pop(key, None)
+        return price
 
     async def _rpc(self, method: str, params: list[Any]) -> Any:
         data = await self.http.post_json(

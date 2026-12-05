@@ -87,6 +87,12 @@ class WalletMonitor:
     async def _new_buys(self, address: str) -> list[ObservedBuy]:
         if self.helius_api_key:
             try:
+                newest = await self._newest_signature(address)
+                if newest and newest in self.seen:
+                    return []
+            except Exception:
+                pass
+            try:
                 return self._buys_from_helius(address, await self._helius(address))
             except Exception as exc:
                 logger.warning("Helius poll failed (%s). Trying public RPC.", exc)
@@ -114,7 +120,7 @@ class WalletMonitor:
     async def _helius(self, address: str) -> list[dict]:
         url = (
             HELIUS_TX_URL.format(address=address)
-            + f"?api-key={self.helius_api_key}&type=SWAP&limit={self.max_signatures}"
+            + f"?api-key={self.helius_api_key}&type=SWAP&limit={min(5, self.max_signatures)}"
         )
         data = await self.http.get_json(url)
         if isinstance(data, dict) and data.get("error"):
@@ -123,10 +129,14 @@ class WalletMonitor:
             raise TemporaryFetchError("Helius returned an unexpected payload")
         return [row for row in data if isinstance(row, dict)]
 
-    async def _signature_rows(self, address: str) -> list[tuple[str, bool]]:
+    async def _newest_signature(self, address: str) -> str | None:
+        rows = await self._signature_rows(address, limit=1)
+        return rows[0][0] if rows else None
+
+    async def _signature_rows(self, address: str, limit: int | None = None) -> list[tuple[str, bool]]:
         result = await self._rpc(
             "getSignaturesForAddress",
-            [address, {"limit": self.max_signatures}],
+            [address, {"limit": int(limit or self.max_signatures)}],
         )
         if not isinstance(result, list):
             raise TemporaryFetchError("Signature list was empty or invalid")

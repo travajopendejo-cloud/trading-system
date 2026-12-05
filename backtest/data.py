@@ -37,8 +37,9 @@ def fetch_daily(symbol: str, start: str, end: str | None = None) -> list[dict[st
             query["endTime"] = stop
         url = PUBLIC_KLINE_URL + "?" + urllib.parse.urlencode(query)
         request = urllib.request.Request(url, headers={"User-Agent": "trading-system", "Accept": "application/json"})
-        with urllib.request.urlopen(request, timeout=30) as response:
-            payload = json.loads(response.read().decode())
+        from core.outbound import read_http
+
+        payload = json.loads(read_http(request, 30).decode() or "null")
         if not isinstance(payload, list) or not payload:
             break
         for item in payload:
@@ -180,8 +181,9 @@ def _hyperliquid_daily(coin: str, start: str) -> list[dict]:
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "User-Agent": "trading-system"},
     )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        payload = json.loads(response.read().decode())
+    from core.outbound import read_http
+
+    payload = json.loads(read_http(request, 20).decode() or "null")
     rows = []
     if not isinstance(payload, list):
         return rows
@@ -218,8 +220,9 @@ def _coinbase_daily(coin: str, start: str) -> list[dict]:
         f"https://api.exchange.coinbase.com/products/{coin}-USD/candles?{query}",
         headers={"User-Agent": "trading-system", "Accept": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        payload = json.loads(response.read().decode())
+    from core.outbound import read_http
+
+    payload = json.loads(read_http(request, 20).decode() or "null")
     rows = []
     if not isinstance(payload, list):
         return rows
