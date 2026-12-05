@@ -198,6 +198,7 @@ class EnsembleTrendBot:
         self.weights = targets
         self.last_decision_date = decision_date
         self.paper_orders.extend(orders)
+        self.paper_orders = self.paper_orders[-400:]
         if self.guard is not None:
             self.guard.update_bot(self.name, self.equity)
         blocked = regime is not None and not regime.get(decision_date, False)

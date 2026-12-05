@@ -330,7 +330,10 @@ class StateStore:
     def record_equity(self, scope: str, equity: float, recorded_at: str | None = None) -> None:
         stamp = recorded_at or _now()
         if not self.enabled:
-            self._memory.setdefault("equity", []).append({"scope": scope, "equity": equity, "recorded_at": stamp})
+            rows = self._memory.setdefault("equity", [])
+            rows.append({"scope": scope, "equity": equity, "recorded_at": stamp})
+            if len(rows) > 500:
+                del rows[:-500]
             return
         with self._lock:
             if self.mode == "sqlite":
@@ -350,7 +353,7 @@ class StateStore:
             return [row for row in self._memory.get("equity", []) if row["scope"] == scope]
         with self._lock:
             rows = self._fetchall(
-                "SELECT scope, equity, recorded_at FROM equity_history WHERE scope = ? ORDER BY recorded_at, id",
+                "SELECT scope, equity, recorded_at FROM equity_history WHERE scope = ? ORDER BY recorded_at DESC, id DESC LIMIT 500",
                 (scope,),
             )
         history = []
@@ -359,6 +362,7 @@ class StateStore:
                 history.append({"scope": row["scope"], "equity": row["equity"], "recorded_at": row["recorded_at"]})
             else:
                 history.append({"scope": row[0], "equity": row[1], "recorded_at": row[2]})
+        history.reverse()
         return history
 
     def append_trade_events(self, events: list[dict[str, Any]]) -> None:

@@ -7,16 +7,13 @@ from typing import Any, Dict
 
 import structlog
 
+from core.bounds import rss_mb
 from core.config import GlobalConfig, load_bot_config, get_settings
-from core.exchange import ExchangeClient
 from core.mock_exchange import MockExchangeClient
 from core.risk import RiskManager
 from core.metrics import Metrics
 from core.telegram_notifier import TelegramNotifier
 from core.dashboard import DashboardServer
-from bots.trend_bot import TrendBot
-from bots.mean_reversion_bot import MeanReversionBot
-from bots.breakout_bot import BreakoutBot
 from bots.ensemble_trend_bot import EnsembleTrendBot
 from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
@@ -63,13 +60,31 @@ class _MemeSniperAdapter:
                 pass
 
 
-BOT_REGISTRY = {
-    "trend_bot": TrendBot,
-    "mean_reversion_bot": MeanReversionBot,
-    "breakout_bot": BreakoutBot,
-    "ensemble_trend": EnsembleTrendBot,
-    "swing": SwingBot,
-}
+# The morning of 5 Dec 2026 the process restarted and daily P&L was measured
+# from $10,000. Before that restart the account was $10,759 with a daily P&L of $55,
+# so the day's open was $10,704.
+KNOWN_DAY_OPEN = {"2026-12-05": 10704.0}
+
+
+def bot_class(name: str):
+    """Paper bots stay imported. The unused ones pull in pandas and ccxt, so they load only if enabled."""
+    if name == "ensemble_trend":
+        return EnsembleTrendBot
+    if name == "swing":
+        return SwingBot
+    if name == "trend_bot":
+        from bots.trend_bot import TrendBot
+
+        return TrendBot
+    if name == "mean_reversion_bot":
+        from bots.mean_reversion_bot import MeanReversionBot
+
+        return MeanReversionBot
+    if name == "breakout_bot":
+        from bots.breakout_bot import BreakoutBot
+
+        return BreakoutBot
+    return None
 
 
 class Orchestrator:
@@ -77,7 +92,7 @@ class Orchestrator:
         self.cfg = global_cfg
         self.settings = get_settings()
         self.bots: Dict[str, Any] = {}
-        self.exchange: ExchangeClient | MockExchangeClient | None = None
+        self.exchange: Any | None = None
         self.risk: RiskManager | None = None
         self.metrics = Metrics()
         self.telegram: TelegramNotifier | None = None
@@ -98,12 +113,15 @@ class Orchestrator:
         saved_guard = self.store.load_blob("portfolio_guard")
         self.guard.load_state(saved_guard if isinstance(saved_guard, dict) else None)
 
-        # Exchange – use mock when mode is "mock" or "demo"
+        # Paper never downloads the Binance market catalog. That catalog, plus the
+        # ccxt session that holds it, was a large part of the 512 MB limit.
         mode = (self.settings.trading_mode or "paper").lower()
-        if mode in ("mock", "demo"):
-            logger.info("using_mock_exchange")
+        if mode in ("mock", "demo", "paper"):
+            logger.info("paper_skips_exchange_catalog")
             self.exchange = MockExchangeClient(seed=42)
         else:
+            from core.exchange import ExchangeClient
+
             self.exchange = ExchangeClient(
                 exchange_id=self.cfg.exchange.get("id", "binance"),
                 api_key=self.settings.api_key,
@@ -112,7 +130,7 @@ class Orchestrator:
                 sandbox=self.cfg.exchange.get("sandbox", True),
                 default_type=self.cfg.exchange.get("options", {}).get("defaultType", "future"),
             )
-        await self.exchange.connect()
+            await self.exchange.connect()
 
         # Risk
         self.risk = RiskManager(
@@ -160,7 +178,7 @@ class Orchestrator:
             allocation_pct = self.cfg.capital_allocation.get(name, 0.0)
             allocated = self._allocation_map().get(name, total_equity * allocation_pct)
 
-            bot_cls = BOT_REGISTRY.get(name)
+            bot_cls = bot_class(name)
             if not bot_cls:
                 logger.warning("unknown_bot", name=name)
                 continue
@@ -210,7 +228,9 @@ class Orchestrator:
         )
 
         self._monitor_task = asyncio.create_task(self._monitor_loop())
+        self._ensure_runtime_state()
         self.hyperliquid.load()
+        self._restore_marks()
         self._hyperliquid_task = asyncio.create_task(self._run_hyperliquid())
         logger.info("orchestrator_started", bots=list(self.bots.keys()), dashboard="http://localhost:8080")
 
@@ -254,6 +274,7 @@ class Orchestrator:
                     break
         if needed:
             self.hyperliquid.adopt_quotes(live_quote)
+            self._save_marks()
 
     def _weight_positions(self) -> tuple[list[dict], float]:
         """Open coin positions marked with the shared live price, never the entry."""
@@ -384,6 +405,7 @@ class Orchestrator:
             "storage_mode": self.store.mode if self.store.mode != "sqlite" else "database",
             "last_heartbeat": self.store.last_heartbeat(),
             "trade_log": self.trade_log(limit=200),
+            "rss_mb": rss_mb(),
         }
 
     def trade_log(self, limit: int | None = None) -> list[dict]:
@@ -510,6 +532,84 @@ class Orchestrator:
             return "paper"
         return raw
 
+    def _ensure_runtime_state(self) -> None:
+        if getattr(self, "_runtime_ready", False):
+            return
+        self._runtime_ready = True
+        self._restore_baseline()
+        self._restore_marks()
+
+    def _account_already_running(self) -> bool:
+        if self.store is None:
+            return False
+        for name in ("hyperliquid_desk", "portfolio_guard", "risk"):
+            blob = self.store.load_blob(name)
+            if isinstance(blob, dict) and blob:
+                return True
+        return False
+
+    def _restore_baseline(self) -> None:
+        saved = self.store.load_blob("daily_baseline") if self.store is not None else None
+        if isinstance(saved, dict) and saved.get("day") and saved.get("open_equity") is not None:
+            self._pnl_day = str(saved["day"])
+            self._pnl_open = float(saved["open_equity"])
+            return
+        from datetime import datetime, timezone
+
+        today = datetime.now(timezone.utc).date().isoformat()
+        if today in KNOWN_DAY_OPEN and self._account_already_running():
+            self._pnl_day = today
+            self._pnl_open = float(KNOWN_DAY_OPEN[today])
+            self._save_baseline()
+
+    def _save_baseline(self) -> None:
+        if self.store is None or getattr(self, "_pnl_open", None) is None:
+            return
+        payload = {"day": self._pnl_day, "open_equity": round(float(self._pnl_open), 2)}
+        if payload == getattr(self, "_baseline_saved", None):
+            return
+        self._baseline_saved = payload
+        self.store.save_blob("daily_baseline", payload)
+
+    def _restore_marks(self) -> None:
+        from datetime import datetime, timezone
+
+        from core.live_prices import restore_marks
+
+        saved = self.store.load_blob("live_marks") if self.store is not None else None
+        if not isinstance(saved, dict):
+            return
+        restore_marks(saved)
+        for coin, row in (saved.get("coins") or {}).items():
+            try:
+                price = float(row.get("price") or 0)
+            except (TypeError, ValueError):
+                continue
+            if price <= 0:
+                continue
+            stamp = row.get("at")
+            moment = None
+            if isinstance(stamp, (int, float)):
+                moment = datetime.fromtimestamp(float(stamp), timezone.utc)
+            self.hyperliquid.last_quotes[coin] = {
+                "mid": price,
+                "funding": float(row.get("funding") or 0),
+                "at": moment,
+                "stale": True,
+            }
+
+    def _save_marks(self) -> None:
+        from core.live_prices import export_marks
+
+        if self.store is None:
+            return
+        payload = export_marks()
+        brief = {coin: row.get("price") for coin, row in (payload.get("coins") or {}).items()}
+        if not brief or brief == getattr(self, "_marks_saved", None):
+            return
+        self._marks_saved = brief
+        self.store.save_blob("live_marks", payload)
+
     def _sync_guard(self, marked_equity: float | None = None) -> None:
         equity = self.initial_equity if marked_equity is None else float(marked_equity)
         if equity <= 0:
@@ -522,15 +622,40 @@ class Orchestrator:
             self.risk.equity = equity
             self.risk.peak_equity = max(float(self.risk.peak_equity), float(self.initial_equity), equity)
             self.risk.daily_pnl = self._daily_pnl(equity)
+        self._save_risk_state()
+
+    def _save_risk_state(self) -> None:
+        """Write the peak, the pause list, and the day open. Skip when nothing changed."""
+        if self.store is None:
+            return
+        import time
+
+        now = time.time()
+        guard_state = self.guard.export_state()
+        if guard_state != getattr(self, "_guard_saved", None):
+            self._guard_saved = guard_state
+            self.store.save_blob("portfolio_guard", guard_state)
+        if self.risk is None:
+            return
+        peak = round(float(self.risk.peak_equity), 2)
+        halted = bool(self.risk.halted)
+        due = now - float(getattr(self, "_risk_saved_at", 0) or 0) >= 60
+        if due or peak != getattr(self, "_saved_peak", None) or halted != getattr(self, "_saved_halt", None):
+            self._saved_peak = peak
+            self._saved_halt = halted
+            self._risk_saved_at = now
+            self.store.save_blob("risk", self.risk.export_state())
 
     def _daily_pnl(self, marked_equity: float) -> float:
         from datetime import datetime, timezone
 
+        self._ensure_runtime_state()
         today = datetime.now(timezone.utc).date().isoformat()
-        if getattr(self, "_pnl_day", None) != today:
+        if getattr(self, "_pnl_day", None) != today or getattr(self, "_pnl_open", None) is None:
             previous = getattr(self, "_last_marked", None)
             self._pnl_day = today
             self._pnl_open = float(self.initial_equity) if previous is None else float(previous)
+            self._save_baseline()
         self._last_marked = float(marked_equity)
         return float(marked_equity) - float(self._pnl_open)
 
@@ -859,4 +984,5 @@ class Orchestrator:
                         break
             except Exception as exc:
                 logger.exception("monitor_error", error=str(exc))
+            logger.info("memory_rss_mb", rss_mb=rss_mb())
             await asyncio.sleep(30)

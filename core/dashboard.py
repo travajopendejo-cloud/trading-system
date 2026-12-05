@@ -606,7 +606,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     heartbeat()
             except Exception:
                 logger.warning("health_heartbeat_failed")
-            self._send(b'{"ok":true,"paper":true}', "application/json")
+            from core.bounds import rss_mb
+
+            body = json.dumps({"ok": True, "paper": True, "rss_mb": rss_mb()}).encode()
+            self._send(body, "application/json")
         elif path == "/metrics":
             try:
                 body = self.get_metrics()

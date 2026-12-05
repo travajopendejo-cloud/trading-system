@@ -300,6 +300,8 @@ class MemeSniperService:
 
         await self._scan_candidates()
         await self._refresh_exits()
+        if len(self._attempts) > 300:
+            self._attempts = dict(list(self._attempts.items())[-200:])
         self._persist()
 
     async def _consider_new_token(self, token: TokenInfo) -> None:

@@ -203,6 +203,7 @@ class WalletCopyManager:
             reason=f"Following {wallet.name} | wallet spent about ${size_usd:.0f}",
         )
         self.recent_signals.append(signal)
+        self.recent_signals = self.recent_signals[-50:]
         logger.info(
             "COPY SIGNAL -> %s bought %s | paper size $%.0f",
             wallet.name,

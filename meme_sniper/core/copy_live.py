@@ -69,8 +69,14 @@ class CopyTestRunner:
         self.book = book
         self.rpc_url = solana_rpc_url()
         self.seen: set[str] = set()
+        self._seen_order: list[str] = []
         self.primed = False
         self.feed = CopyFeed(listen=self.listen, poll=self.poll)
+
+    def _remember(self, signature: str) -> None:
+        from core.bounds import remember
+
+        remember(self.seen, self._seen_order, signature, 2000)
 
     async def listen(self) -> None:
         import aiohttp
@@ -111,9 +117,9 @@ class CopyTestRunner:
                 signature = str(row.get("signature") or "")
                 if not signature or signature in self.seen or row.get("err"):
                     if signature:
-                        self.seen.add(signature)
+                        self._remember(signature)
                     continue
-                self.seen.add(signature)
+                self._remember(signature)
                 fresh.append(signature)
             if not self.primed:
                 continue
@@ -125,7 +131,7 @@ class CopyTestRunner:
     async def _handle_signature(self, signature: str, wallet_hint: str = "") -> None:
         if signature in self.seen and wallet_hint == "":
             return
-        self.seen.add(signature)
+        self._remember(signature)
         if not self.primed:
             return
         try:
