@@ -1,0 +1,11 @@
+# Paper insider cluster-buy pot. A yardstick only. It does not trade crypto,
+# it does not use a broker, and it is separate from the Bitcoin and stock pots.
+budget: 10000
+max_positions: 10
+fee_rate: 0.0005
+slippage_rate: 0.001
+min_cluster_dollars: 10000
+min_price: 5
+hold_trading_days: 21
+daily_byte_cap: 10000000
+requests_per_second: 2
