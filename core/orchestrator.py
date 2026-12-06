@@ -262,6 +262,10 @@ class Orchestrator:
                 await asyncio.to_thread(maybe_run_research, self.hyperliquid)
             except Exception as exc:
                 logger.warning("hyperliquid_research_failed", error=str(exc))
+            try:
+                await asyncio.to_thread(self._protect_trend_profits)
+            except Exception as exc:
+                logger.warning("profit_lock_failed", error=str(exc))
             await asyncio.sleep(60)
 
     def _refresh_marks(self) -> None:
@@ -277,8 +281,22 @@ class Orchestrator:
             self.hyperliquid.adopt_quotes(live_quote)
             self._save_marks()
 
+    def _protect_trend_profits(self) -> None:
+        """Bank a trend gain on a fresh mark. A stale mark is left alone."""
+        for bot in self.bots.values():
+            if not hasattr(bot, "protect_profits"):
+                continue
+            for symbol in list(getattr(bot, "weights", {}) or {}):
+                quote = live_quote(symbol)
+                bot.protect_profits(
+                    symbol,
+                    quote.get("price"),
+                    bool(quote.get("stale")) or not quote.get("price"),
+                )
+
     def _weight_positions(self) -> tuple[list[dict], float]:
         """Open coin positions marked with the shared live price, never the entry."""
+        self._protect_trend_profits()
         rows: list[dict] = []
         unrealized = 0.0
         for name, bot in self.bots.items():
@@ -297,20 +315,21 @@ class Orchestrator:
                 sized = coin_position(weight, bot_equity, entry)
                 if mark and float(mark) > 0:
                     unrealized += unrealized_pnl(sized["amount"], entry, float(mark))
-                rows.append(
-                    {
-                        "bot": name,
-                        "symbol": symbol,
-                        "side": "long" if weight > 0 else "short",
-                        "amount": round(abs(sized["amount"]), 8),
-                        "notional": round(sized["notional"], 2),
-                        "weight": round(weight, 4),
-                        "entry_price": entry,
-                        "mark_price": None if not mark else float(mark),
-                        "stale": True if not mark else bool(mark_row.get("stale")),
-                        "price_age_seconds": mark_row.get("price_age_seconds"),
-                    }
-                )
+                row = {
+                    "bot": name,
+                    "symbol": symbol,
+                    "side": "long" if weight > 0 else "short",
+                    "amount": round(abs(sized["amount"]), 8),
+                    "notional": round(sized["notional"], 2),
+                    "weight": round(weight, 4),
+                    "entry_price": entry,
+                    "mark_price": None if not mark else float(mark),
+                    "stale": True if not mark else bool(mark_row.get("stale")),
+                    "price_age_seconds": mark_row.get("price_age_seconds"),
+                }
+                if hasattr(bot, "profit_lock_view"):
+                    row.update(bot.profit_lock_view(symbol))
+                rows.append(row)
         return rows, unrealized
 
     def get_status(self) -> dict[str, Any]:

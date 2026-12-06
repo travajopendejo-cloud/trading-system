@@ -1,0 +1,99 @@
+"""Trailing profit lock for the trend book. Paper only."""
+
+from datetime import datetime, timezone
+
+import pytest
+
+from bots.ensemble_trend_bot import (
+    EnsembleTrendBot,
+    profit_lock_floor,
+    profit_lock_should_close,
+)
+from core.dashboard import DASHBOARD_HTML
+from core.state_store import StateStore
+
+
+class Config:
+    name = "ensemble_trend"
+    parameters = {"profit_lock_activate_pct": 0.10, "profit_lock_keep": 0.70, "shorts": True, "short_scale": 0.5}
+
+
+def _bot(store=None):
+    bot = EnsembleTrendBot(Config(), allocated_equity=8600, trading_mode="paper")
+    if store is not None:
+        bot.attach_store(store)
+    return bot
+
+
+def test_lock_turns_on_at_ten_percent_and_exits_at_seventy_percent_of_the_peak():
+    # A short from 100 to 90 is a 10% gain. The floor keeps 70% of that gain.
+    assert profit_lock_floor("short", 100, 91, 0.10, 0.70) is None
+    assert profit_lock_floor("short", 100, 90, 0.10, 0.70) == pytest.approx(93)
+    assert profit_lock_should_close("short", 100, 90, 90, 0.10, 0.70) is False
+    # Peak gain is 20% at 80. 70% of that is 14%, so the short closes above 86.
+    assert profit_lock_should_close("short", 100, 85, 80, 0.10, 0.70) is False
+    assert profit_lock_should_close("short", 100, 87, 80, 0.10, 0.70) is True
+    # A long from 100 to 120 is a 20% gain. The floor is 114.
+    assert profit_lock_floor("long", 100, 120, 0.10, 0.70) == pytest.approx(114)
+    assert profit_lock_should_close("long", 100, 115, 120, 0.10, 0.70) is False
+    assert profit_lock_should_close("long", 100, 113, 120, 0.10, 0.70) is True
+
+
+def test_a_stale_mark_does_not_move_the_peak_or_close():
+    bot = _bot()
+    bot.weights = {"BTCUSDT": -0.175}
+    bot.entry_prices = {"BTCUSDT": 100.0}
+    bot.profit_peaks = {"BTCUSDT": {"side": "short", "best": 80.0}}
+    assert bot.protect_profits("BTCUSDT", 87.0, True) is False
+    assert bot.weights["BTCUSDT"] == -0.175
+    assert bot.profit_peaks["BTCUSDT"]["best"] == 80.0
+
+
+def test_first_live_mark_seeds_the_peak_and_does_not_close(tmp_path):
+    store = StateStore.sqlite(str(tmp_path / "paper.db"))
+    bot = _bot(store)
+    bot.weights = {"BTCUSDT": -0.175}
+    bot.entry_prices = {"BTCUSDT": 59676.0}
+    now = datetime(2026, 12, 6, 9, tzinfo=timezone.utc)
+    assert bot.protect_profits("BTCUSDT", 44034.0, False, now) is False
+    assert bot.weights["BTCUSDT"] == -0.175
+    assert bot.profit_peaks["BTCUSDT"]["best"] == 44034.0
+    view = bot.profit_lock_view("BTCUSDT")
+    assert view["floor_price"] > 44034.0
+    assert "rises" in view["profit_lock"]
+    store.close()
+
+
+def test_exit_blocks_the_same_side_until_the_signal_resets_and_the_peak_reloads(tmp_path):
+    store = StateStore.sqlite(str(tmp_path / "paper.db"))
+    bot = _bot(store)
+    bot.weights = {"BTCUSDT": -0.2, "ETHUSDT": 0.2}
+    bot.entry_prices = {"BTCUSDT": 100.0, "ETHUSDT": 100.0}
+    now = datetime(2026, 12, 6, 9, tzinfo=timezone.utc)
+    bot.protect_profits("BTCUSDT", 80.0, False, now)
+    assert bot.protect_profits("BTCUSDT", 87.0, False, now) is True
+    assert bot.weights["BTCUSDT"] == 0.0
+    assert any(event.get("reason") == "profit_lock" and event.get("action") == "close" for event in store.trade_events())
+    assert bot._apply_reentry_block({"BTCUSDT": -0.2, "ETHUSDT": 0.2})["BTCUSDT"] == 0.0
+    armed = bot._apply_reentry_block({"BTCUSDT": 0.0, "ETHUSDT": 0.2})
+    assert armed["BTCUSDT"] == 0.0
+    assert bot.reentry_block["BTCUSDT"]["armed"] is True
+    assert bot._apply_reentry_block({"BTCUSDT": -0.2})["BTCUSDT"] == -0.2
+    assert "BTCUSDT" not in bot.reentry_block
+
+    bot.weights = {"ETHUSDT": 0.2}
+    bot.protect_profits("ETHUSDT", 120.0, False, now)
+    assert bot.protect_profits("ETHUSDT", 113.0, False, now) is True
+    assert bot.weights["ETHUSDT"] == 0.0
+
+    reloaded = _bot()
+    reloaded.attach_store(store)
+    assert reloaded.profit_peaks == {}
+    reloaded.weights = {"SOLUSDT": -0.1}
+    reloaded.entry_prices = {"SOLUSDT": 100.0}
+    reloaded.protect_profits("SOLUSDT", 70.0, False, now)
+    again = _bot()
+    again.attach_store(store)
+    assert again.profit_peaks["SOLUSDT"]["best"] == 70.0
+    assert "profit_lock" in DASHBOARD_HTML
+    store.close()
