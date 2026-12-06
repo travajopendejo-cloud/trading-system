@@ -330,7 +330,7 @@ class EnsembleTrendBot:
         raw = getattr(self.config, "parameters", {}) or {}
         return (
             float(raw.get("profit_lock_activate_pct", 0.10)),
-            float(raw.get("profit_lock_keep", 0.70)),
+            float(raw.get("profit_lock_keep", 0.80)),
         )
 
     def _apply_reentry_block(self, targets: dict[str, float]) -> dict[str, float]:
@@ -391,15 +391,16 @@ class EnsembleTrendBot:
         floor = profit_lock_floor(side, float(entry), float(best), activate, keep)
         if floor is None:
             return {"profit_lock": "Profit lock is off until the gain reaches 10%."}
+        kept = int(round(keep * 100))
         if side == "short":
             sentence = (
                 f"Closes this short if the price rises to {floor:,.2f}. "
-                "That keeps 70% of the best gain."
+                f"That keeps {kept}% of the best gain."
             )
         else:
             sentence = (
                 f"Closes this long if the price falls to {floor:,.2f}. "
-                "That keeps 70% of the best gain."
+                f"That keeps {kept}% of the best gain."
             )
         return {"floor_price": round(floor, 8), "profit_lock": sentence}
 
