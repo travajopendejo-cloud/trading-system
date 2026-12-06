@@ -296,16 +296,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const benchEl = document.getElementById('benchmark-body');
         if (benchEl) {
           const bench = data.benchmark || {};
+          const dip = bench.dip_text || 'Dip buy at $40k: waiting.';
           if (!bench.buys_done) {
-            benchEl.textContent = bench.stale
-              ? 'Waiting for a fresh Bitcoin price. It will not buy while the mark is stale.'
-              : 'The monthly Bitcoin buyer has not bought yet.';
+            benchEl.textContent = (bench.stale
+              ? 'Waiting for a fresh Bitcoin price. It will not buy while the mark is stale. '
+              : 'The monthly Bitcoin buyer has not bought yet. ') + dip;
           } else {
             const ret = bench.return_pct == null ? 'no mark yet' : Number(bench.return_pct).toFixed(1) + '%';
             const book = bench.book_return_pct == null ? 'not measured yet' : Number(bench.book_return_pct).toFixed(1) + '%';
-            benchEl.textContent = 'Invested $' + Number(bench.invested).toFixed(2)
+            const opening = bench.opening_capped
+              ? 'The starting buy used the whole budget, because the budget is under $2,000. '
+              : 'The first buy was a larger $' + Number(bench.opening_buy).toFixed(2) + ' starting buy. ';
+            benchEl.textContent = opening + dip + ' '
+              + 'Invested $' + Number(bench.invested).toFixed(2)
               + ' of $' + Number(bench.budget).toFixed(2)
-              + ' in ' + bench.buys_done + ' of ' + bench.buys_planned + ' monthly buys. '
+              + ' in ' + bench.buys_done + ' of ' + bench.buys_planned + ' buys. '
               + 'Holds ' + Number(bench.btc).toFixed(6) + ' BTC. '
               + 'Average buy price $' + Number(bench.average_price).toFixed(2) + '. '
               + 'Worth $' + (bench.value == null ? '—' : Number(bench.value).toFixed(2))
