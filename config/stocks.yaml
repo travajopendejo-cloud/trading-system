@@ -1,0 +1,19 @@
+# Paper long-term stock pot. A yardstick only. It does not trade crypto
+# and it does not use a broker. Add a ticker here to give it a share.
+budget: 10000
+buys: 12
+fee_rate: 0.0005
+slippage_rate: 0.0005
+tickers:
+  - symbol: NBIS
+    name: Nebius
+  - symbol: CRWV
+    name: CoreWeave
+  - symbol: NVDA
+    name: Nvidia
+  - symbol: AMD
+    name: AMD
+  - symbol: GOOGL
+    name: Alphabet
+  - symbol: UBER
+    name: Uber

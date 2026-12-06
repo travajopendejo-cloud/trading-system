@@ -148,6 +148,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <p class="refresh">A paper yardstick only. It does not change the trading account, the drawdown, or the risk brakes.</p>
   </div>
 
+  <div class="card" id="stocks" style="margin-bottom: 16px;">
+    <h2>Long-term stock pot</h2>
+    <div id="stocks-body" style="color:var(--muted)">Loading…</div>
+    <p class="refresh">A paper yardstick only. US prices may be delayed. It does not change the crypto account.</p>
+  </div>
+
   <div class="card" id="year-pnl" style="margin-bottom: 20px; overflow-x: auto;">
     <h2 id="year-pnl-title">This year's closed P&amp;L</h2>
     <div id="year-pnl-body" style="color:var(--muted)">Loading…</div>
@@ -319,6 +325,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               + ', the trading book is ' + book
               + ' and this buyer is ' + ret + '.';
           }
+        }
+        const stocksEl = document.getElementById('stocks-body');
+        if (stocksEl) {
+          const stocks = data.stocks || {};
+          const holdings = (stocks.holdings || []).map(row => {
+            if (!row.shares) return row.symbol + ' (' + row.name + '): no shares yet.';
+            const ret = row.return_pct == null ? 'no price yet' : Number(row.return_pct).toFixed(1) + '%';
+            return row.symbol + ' (' + row.name + '): ' + Number(row.shares).toFixed(4) + ' shares, average $'
+              + Number(row.average_price).toFixed(2) + ', worth $'
+              + (row.value == null ? '—' : Number(row.value).toFixed(2)) + ', return ' + ret + '.';
+          });
+          const pot = stocks.buys_done
+            ? 'Invested $' + Number(stocks.invested).toFixed(2) + ' of $' + Number(stocks.budget).toFixed(2)
+              + ' in ' + stocks.buys_done + ' of ' + stocks.buys_planned + ' buys. Worth $'
+              + (stocks.value == null ? '—' : Number(stocks.value).toFixed(2))
+              + ', return ' + (stocks.return_pct == null ? 'no price yet. ' : Number(stocks.return_pct).toFixed(1) + '%. ')
+            : 'No shares yet. ';
+          stocksEl.textContent = pot + (stocks.next_buy || '') + ' ' + holdings.join(' ')
+            + ' ' + (stocks.delayed || 'US prices may be delayed.');
         }
         const deskEl = document.getElementById('desk-results-body');
         if (deskEl) {
