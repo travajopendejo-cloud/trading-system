@@ -19,6 +19,7 @@ from bots.ensemble_trend_bot import EnsembleTrendBot
 from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
 from core.btc_benchmark import MonthlyBtcBuyer
+from core.stock_benchmark import StockPot, load_stock_config
 from core.live_prices import cached_quote
 from core.live_prices import quote as live_quote
 from core.hyperliquid_desk import HyperliquidDesk
@@ -108,6 +109,8 @@ class Orchestrator:
         self.store = StateStore.local()
         self.hyperliquid = HyperliquidDesk(lambda: self.store, self.guard)
         self.benchmark = MonthlyBtcBuyer(self.initial_equity, lambda: self.store)
+        stocks = load_stock_config()
+        self.stocks = StockPot(stocks["budget"], stocks["tickers"], lambda: self.store, buys=stocks["buys"])
         self._hyperliquid_task: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -273,6 +276,10 @@ class Orchestrator:
                 await asyncio.to_thread(self._tick_benchmark, None)
             except Exception as exc:
                 logger.warning("benchmark_failed", error=str(exc))
+            try:
+                await asyncio.to_thread(self.stocks.tick)
+            except Exception as exc:
+                logger.warning("stock_pot_failed", error=str(exc))
             await asyncio.sleep(60)
 
     def _refresh_marks(self) -> None:
@@ -410,6 +417,10 @@ class Orchestrator:
         self._sync_guard(marked_equity)
         equity = marked_equity
         self._tick_benchmark(marked_equity)
+        try:
+            self.stocks.tick()
+        except Exception as exc:
+            logger.warning("stock_pot_failed", error=str(exc))
         daily_pnl = self._daily_pnl(marked_equity)
         drop = self.guard.portfolio_drawdown()
         drawdown = 0.0 if drop is None else round(max(0.0, -float(drop)), 4)
@@ -437,6 +448,7 @@ class Orchestrator:
             "rss_mb": rss_mb(),
             "outbound": outbound_report(),
             "benchmark": self._benchmark_status(marked_equity),
+            "stocks": self.stocks.status(),
         }
 
     def _tick_benchmark(self, book_equity: float | None) -> None:
