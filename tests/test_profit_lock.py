@@ -15,7 +15,7 @@ from core.state_store import StateStore
 
 class Config:
     name = "ensemble_trend"
-    parameters = {"profit_lock_activate_pct": 0.10, "profit_lock_keep": 0.70, "shorts": True, "short_scale": 0.5}
+    parameters = {"profit_lock_activate_pct": 0.10, "profit_lock_keep": 0.80, "shorts": True, "short_scale": 0.5}
 
 
 def _bot(store=None):
@@ -30,13 +30,19 @@ def test_lock_turns_on_at_ten_percent_and_exits_at_seventy_percent_of_the_peak()
     assert profit_lock_floor("short", 100, 91, 0.10, 0.70) is None
     assert profit_lock_floor("short", 100, 90, 0.10, 0.70) == pytest.approx(93)
     assert profit_lock_should_close("short", 100, 90, 90, 0.10, 0.70) is False
-    # Peak gain is 20% at 80. 70% of that is 14%, so the short closes above 86.
+    # Peak gain is 20% at 80. Keeping 70% of that is a 14% gain, so the short closes above 86.
     assert profit_lock_should_close("short", 100, 85, 80, 0.10, 0.70) is False
     assert profit_lock_should_close("short", 100, 87, 80, 0.10, 0.70) is True
-    # A long from 100 to 120 is a 20% gain. The floor is 114.
+    # Keeping 80% of a 20% peak is a 16% gain. The short floor is 84 and the long floor is 116.
+    assert profit_lock_floor("short", 100, 80, 0.10, 0.80) == pytest.approx(84)
+    assert profit_lock_should_close("short", 100, 83, 80, 0.10, 0.80) is False
+    assert profit_lock_should_close("short", 100, 85, 80, 0.10, 0.80) is True
     assert profit_lock_floor("long", 100, 120, 0.10, 0.70) == pytest.approx(114)
     assert profit_lock_should_close("long", 100, 115, 120, 0.10, 0.70) is False
     assert profit_lock_should_close("long", 100, 113, 120, 0.10, 0.70) is True
+    assert profit_lock_floor("long", 100, 120, 0.10, 0.80) == pytest.approx(116)
+    assert profit_lock_should_close("long", 100, 117, 120, 0.10, 0.80) is False
+    assert profit_lock_should_close("long", 100, 115, 120, 0.10, 0.80) is True
 
 
 def test_a_stale_mark_does_not_move_the_peak_or_close():
@@ -61,6 +67,7 @@ def test_first_live_mark_seeds_the_peak_and_does_not_close(tmp_path):
     view = bot.profit_lock_view("BTCUSDT")
     assert view["floor_price"] > 44034.0
     assert "rises" in view["profit_lock"]
+    assert "80%" in view["profit_lock"]
     store.close()
 
 
