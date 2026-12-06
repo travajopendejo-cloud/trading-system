@@ -47,13 +47,12 @@ LOOKBACK_DAYS = 10
 SEEN_DAYS = 15
 HISTORY_DAYS = 365 * 4
 MAX_PAGES = 8
-FALLBACK_AGENT = "trading-system-paper research <no-reply@example.com>"
+FALLBACK_AGENT = "trading-system-paper research bmmkdg1k@mail.grokbot.com"
 ATOM_URL = (
     "https://www.sec.gov/cgi-bin/browse-edgar"
     "?action=getcurrent&type=4&owner=include&count=100&start={start}&output=atom"
 )
 ACCESSION = re.compile(r"\d{10}-\d{2}-\d{6}")
-_AGENT_WARNED = False
 
 
 def load_insider_config(path: str | None = None) -> dict:
@@ -78,15 +77,9 @@ def load_insider_config(path: str | None = None) -> dict:
 
 
 def resolve_user_agent() -> str:
-    """SEC asks for a name and a contact email. The env var is the supported way."""
-    global _AGENT_WARNED
+    """SEC asks for a name and a contact email. SEC_USER_AGENT overrides the default."""
     value = os.environ.get("SEC_USER_AGENT", "").strip()
-    if value:
-        return value
-    if not _AGENT_WARNED:
-        _AGENT_WARNED = True
-        logger.warning("SEC_USER_AGENT is not set; using %s", FALLBACK_AGENT)
-    return FALLBACK_AGENT
+    return value or FALLBACK_AGENT
 
 
 def sec_request(url: str) -> urllib.request.Request:

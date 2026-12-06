@@ -293,14 +293,13 @@ def test_daily_index_is_a_second_source_after_the_close():
     assert len([url for url in calls if url.endswith(".txt")]) == 1
 
 
-def test_sec_user_agent_comes_from_the_environment(monkeypatch):
-    import core.insider_cluster as mod
-
-    mod._AGENT_WARNED = False
+def test_sec_user_agent_comes_from_the_environment(monkeypatch, caplog):
     monkeypatch.delenv("SEC_USER_AGENT", raising=False)
-    request = sec_request("https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4")
-    assert request.get_header("User-agent") == FALLBACK_AGENT
-    assert resolve_user_agent() == FALLBACK_AGENT
+    with caplog.at_level(30, logger="core.insider_cluster"):
+        request = sec_request("https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4")
+        assert resolve_user_agent() == FALLBACK_AGENT
+    assert request.get_header("User-agent") == "trading-system-paper research bmmkdg1k@mail.grokbot.com"
+    assert not any("SEC_USER_AGENT" in record.message for record in caplog.records)
     monkeypatch.setenv("SEC_USER_AGENT", "Paper Desk desk@example.com")
     assert sec_request("https://www.sec.gov/").get_header("User-agent") == "Paper Desk desk@example.com"
     assert load_insider_config()["requests_per_second"] == 2
