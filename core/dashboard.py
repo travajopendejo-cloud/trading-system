@@ -142,6 +142,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div id="desk-results-body" style="color:var(--muted)">Loading…</div>
   </div>
 
+  <div class="card" id="benchmark" style="margin-bottom: 16px;">
+    <h2>Monthly Bitcoin buyer</h2>
+    <div id="benchmark-body" style="color:var(--muted)">Loading…</div>
+    <p class="refresh">A paper yardstick only. It does not change the trading account, the drawdown, or the risk brakes.</p>
+  </div>
+
   <div class="card" id="year-pnl" style="margin-bottom: 20px; overflow-x: auto;">
     <h2 id="year-pnl-title">This year's closed P&amp;L</h2>
     <div id="year-pnl-body" style="color:var(--muted)">Loading…</div>
@@ -286,6 +292,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           });
           const link = feed.mode ? ' Feed: ' + feed.mode + (feed.connected ? ', socket up.' : ', socket down.') : '';
           copyEl.textContent = (lines.join(' ') || 'Paper copy test has not reported yet.') + link;
+        }
+        const benchEl = document.getElementById('benchmark-body');
+        if (benchEl) {
+          const bench = data.benchmark || {};
+          if (!bench.buys_done) {
+            benchEl.textContent = bench.stale
+              ? 'Waiting for a fresh Bitcoin price. It will not buy while the mark is stale.'
+              : 'The monthly Bitcoin buyer has not bought yet.';
+          } else {
+            const ret = bench.return_pct == null ? 'no mark yet' : Number(bench.return_pct).toFixed(1) + '%';
+            const book = bench.book_return_pct == null ? 'not measured yet' : Number(bench.book_return_pct).toFixed(1) + '%';
+            benchEl.textContent = 'Invested $' + Number(bench.invested).toFixed(2)
+              + ' of $' + Number(bench.budget).toFixed(2)
+              + ' in ' + bench.buys_done + ' of ' + bench.buys_planned + ' monthly buys. '
+              + 'Holds ' + Number(bench.btc).toFixed(6) + ' BTC. '
+              + 'Average buy price $' + Number(bench.average_price).toFixed(2) + '. '
+              + 'Worth $' + (bench.value == null ? '—' : Number(bench.value).toFixed(2))
+              + ', return ' + ret + '. '
+              + 'Since ' + (bench.started_at || 'the start')
+              + ', the trading book is ' + book
+              + ' and this buyer is ' + ret + '.';
+          }
         }
         const deskEl = document.getElementById('desk-results-body');
         if (deskEl) {
