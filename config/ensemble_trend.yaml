@@ -27,6 +27,10 @@ parameters:
   shorts: true
   short_scale: 0.5
   funding_filter: false
+  # Bank a gain once it is 10% from the entry. After that, close the whole
+  # position if the open gain falls below 70% of its best gain.
+  profit_lock_activate_pct: 0.10
+  profit_lock_keep: 0.70
 
 risk:
   max_positions: 4

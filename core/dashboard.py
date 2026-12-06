@@ -411,7 +411,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <td style="color:${p.side === 'long' ? 'var(--green)' : 'var(--red)'}">${p.side}</td>
             <td>${Number(p.amount).toFixed(5)}${p.notional ? ' ($' + Number(p.notional).toFixed(0) + ')' : ''}</td>
             <td>${fmtPx(p.entry_price)}</td>
-            <td>${p.mark_price == null ? '—' : fmtPx(p.mark_price)}</td>
+            <td>${p.mark_price == null ? '—' : fmtPx(p.mark_price)}${p.profit_lock ? '<div style="color:var(--muted);font-size:0.75rem;margin-top:4px">' + p.profit_lock + '</div>' : ''}</td>
           </tr>`).join('');
 
       const logBody = document.getElementById('trade-log-body');

@@ -35,6 +35,44 @@ def _btc_below_average(frame: dict, window: int = 200) -> dict[str, bool]:
     return {date: index >= window and not above.get(date, False) for index, date in enumerate(dates)}
 
 
+def open_profit_pct(side: str, entry: float, mark: float) -> float | None:
+    """Gain as a fraction of the entry. Shorts gain when the mark falls."""
+    if entry <= 0 or mark <= 0:
+        return None
+    if side == "short":
+        return (float(entry) - float(mark)) / float(entry)
+    return (float(mark) - float(entry)) / float(entry)
+
+
+def best_price(side: str, previous: float | None, mark: float) -> float:
+    """Lowest mark for a short, highest mark for a long."""
+    if previous is None:
+        return float(mark)
+    if side == "short":
+        return min(float(previous), float(mark))
+    return max(float(previous), float(mark))
+
+
+def profit_lock_floor(side: str, entry: float, best: float, activate: float, keep: float) -> float | None:
+    """Price that banks `keep` of the best gain. None until the gain reaches `activate`."""
+    peak = open_profit_pct(side, entry, best)
+    if peak is None or peak < activate:
+        return None
+    locked = keep * peak
+    if side == "short":
+        return float(entry) * (1.0 - locked)
+    return float(entry) * (1.0 + locked)
+
+
+def profit_lock_should_close(side: str, entry: float, mark: float, best: float, activate: float, keep: float) -> bool:
+    """True when the lock is on and the open gain has fallen below `keep` of the peak."""
+    peak = open_profit_pct(side, entry, best)
+    current = open_profit_pct(side, entry, mark)
+    if peak is None or current is None or peak < activate:
+        return False
+    return current < keep * peak
+
+
 def _btc_above_average(frame: dict, window: int = 200) -> dict[str, bool]:
     closes = frame.get("close") or []
     dates = frame.get("date") or []
@@ -62,6 +100,8 @@ class EnsembleTrendBot:
         self.weights: dict[str, float] = {}
         self.last_prices: dict[str, float] = {}
         self.entry_prices: dict[str, float] = {}
+        self.profit_peaks: dict[str, dict] = {}
+        self.reentry_block: dict[str, dict] = {}
         self.paper_orders: list[dict] = []
         self._log_events: list[dict] = []
         self.last_decision_date: str | None = None
@@ -85,6 +125,16 @@ class EnsembleTrendBot:
         self.weights = dict(saved.get("weights") or {})
         self.last_prices = dict(saved.get("prices") or {})
         self.entry_prices = {key: float(value) for key, value in (saved.get("entry_prices") or {}).items()}
+        self.profit_peaks = {
+            symbol: {"side": str(row.get("side") or ""), "best": float(row["best"])}
+            for symbol, row in (saved.get("profit_peaks") or {}).items()
+            if isinstance(row, dict) and row.get("best")
+        }
+        self.reentry_block = {
+            symbol: {"side": str(row.get("side") or ""), "armed": bool(row.get("armed")), "exit_date": row.get("exit_date")}
+            for symbol, row in (saved.get("reentry_block") or {}).items()
+            if isinstance(row, dict)
+        }
         self.paper_orders = list(saved.get("orders") or [])
         if saved.get("equity") is not None:
             self.equity = float(saved["equity"])
@@ -147,6 +197,7 @@ class EnsembleTrendBot:
         )
         scale = self.guard.exposure_scale(self.name) if self.guard else 1.0
         targets = {symbol: weight * scale for symbol, weight in result.ending_weights.items()}
+        targets = self._apply_reentry_block(targets)
         orders = []
         for symbol, new_weight in targets.items():
             old_weight = self.weights.get(symbol, 0.0)
@@ -239,6 +290,8 @@ class EnsembleTrendBot:
                 "weights": self.weights,
                 "prices": self.last_prices,
                 "entry_prices": self.entry_prices,
+                "profit_peaks": self.profit_peaks,
+                "reentry_block": self.reentry_block,
                 "orders": self.paper_orders,
                 "equity": self.equity,
                 "status_note": self.status_note,
@@ -272,6 +325,125 @@ class EnsembleTrendBot:
         if self.store is not None and self._log_events:
             self.store.append_trade_events(self._log_events)
         self._log_events = []
+
+    def _lock_settings(self) -> tuple[float, float]:
+        raw = getattr(self.config, "parameters", {}) or {}
+        return (
+            float(raw.get("profit_lock_activate_pct", 0.10)),
+            float(raw.get("profit_lock_keep", 0.70)),
+        )
+
+    def _apply_reentry_block(self, targets: dict[str, float]) -> dict[str, float]:
+        """A profit-lock exit stays closed until that side's signal turns off and comes back."""
+        chosen = dict(targets)
+        for symbol, block in list(self.reentry_block.items()):
+            weight = float(chosen.get(symbol, 0) or 0)
+            side = "long" if weight > 0 else "short" if weight < 0 else None
+            if side != block.get("side"):
+                block["armed"] = True
+                continue
+            if not block.get("armed"):
+                chosen[symbol] = 0.0
+                continue
+            self.reentry_block.pop(symbol, None)
+        return chosen
+
+    def protect_profits(self, symbol: str, mark: float | None, stale: bool, now=None) -> bool:
+        """Update the best price, or close the whole position. A stale mark does nothing."""
+        if stale or mark is None or float(mark) <= 0:
+            return False
+        weight = float(self.weights.get(symbol, 0) or 0)
+        if abs(weight) <= 1e-9:
+            return False
+        side = "long" if weight > 0 else "short"
+        entry = self.entry_prices.get(symbol)
+        if not entry or float(entry) <= 0:
+            return False
+        mark = float(mark)
+        entry = float(entry)
+        state = self.profit_peaks.get(symbol)
+        if not state or state.get("side") != side or state.get("best") is None:
+            self.profit_peaks[symbol] = {"side": side, "best": mark}
+            self._persist()
+            return False
+        previous = float(state["best"])
+        best = best_price(side, previous, mark)
+        state["best"] = best
+        activate, keep = self._lock_settings()
+        if profit_lock_should_close(side, entry, mark, best, activate, keep):
+            self._close_profit_lock(symbol, side, mark, entry, now)
+            return True
+        if best != previous:
+            self._persist()
+        return False
+
+    def profit_lock_view(self, symbol: str) -> dict:
+        """Floor price and a plain sentence for the dashboard. Empty until the lock is on."""
+        weight = float(self.weights.get(symbol, 0) or 0)
+        if abs(weight) <= 1e-9:
+            return {}
+        side = "long" if weight > 0 else "short"
+        entry = self.entry_prices.get(symbol)
+        best = (self.profit_peaks.get(symbol) or {}).get("best")
+        if not entry or best is None:
+            return {"profit_lock": "Profit lock is off until the gain reaches 10%."}
+        activate, keep = self._lock_settings()
+        floor = profit_lock_floor(side, float(entry), float(best), activate, keep)
+        if floor is None:
+            return {"profit_lock": "Profit lock is off until the gain reaches 10%."}
+        if side == "short":
+            sentence = (
+                f"Closes this short if the price rises to {floor:,.2f}. "
+                "That keeps 70% of the best gain."
+            )
+        else:
+            sentence = (
+                f"Closes this long if the price falls to {floor:,.2f}. "
+                "That keeps 70% of the best gain."
+            )
+        return {"floor_price": round(floor, 8), "profit_lock": sentence}
+
+    def _close_profit_lock(self, symbol: str, side: str, mark: float, entry: float, now) -> None:
+        from datetime import datetime, timezone
+
+        moment = now or datetime.now(timezone.utc)
+        if getattr(moment, "tzinfo", None) is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        day = moment.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        old_weight = float(self.weights.get(symbol, 0) or 0)
+        self._log_events.extend(
+            events_for_weight_change(
+                bot=self.name,
+                symbol=symbol,
+                old_weight=old_weight,
+                new_weight=0.0,
+                equity=book_equity(self.allocated_equity, self.equity),
+                price=mark,
+                entry_price=entry,
+                reason="profit_lock",
+                decision_date=day,
+            )
+        )
+        self.paper_orders.append(
+            {
+                "symbol": symbol,
+                "side": "buy" if side == "short" else "sell",
+                "usd": round(abs(old_weight) * book_equity(self.allocated_equity, self.equity), 2),
+                "price": mark,
+                "signal_price": mark,
+                "mode": "paper",
+                "date": day,
+                "reason": "profit_lock",
+            }
+        )
+        self.paper_orders = self.paper_orders[-400:]
+        self.weights[symbol] = 0.0
+        self.entry_prices.pop(symbol, None)
+        self.profit_peaks.pop(symbol, None)
+        self.last_prices[symbol] = mark
+        self.reentry_block[symbol] = {"side": side, "armed": False, "exit_date": day}
+        self._flush_log()
+        self._persist()
 
     def _fill_missing_entries(self) -> None:
         for symbol in list(self.weights):

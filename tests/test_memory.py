@@ -40,9 +40,10 @@ def test_daily_open_survives_a_restart_and_repairs_today(tmp_path, monkeypatch):
     )
     store = StateStore.sqlite(str(tmp_path / "paper.db"))
     config = load_global_config("config/global.yaml")
+    today = datetime.now(timezone.utc).date().isoformat()
     first = Orchestrator(config)
     first.store = store
-    first._pnl_day = "2026-12-05"
+    first._pnl_day = today
     first._pnl_open = 10704.0
     first._save_baseline()
 
