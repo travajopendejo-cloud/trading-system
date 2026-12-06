@@ -154,6 +154,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <p class="refresh">A paper yardstick only. US prices may be delayed. It does not change the crypto account.</p>
   </div>
 
+  <div class="card" id="insider" style="margin-bottom: 16px;">
+    <h2>Insider cluster buys</h2>
+    <div id="insider-body" style="color:var(--muted)">Loading…</div>
+    <p class="refresh">A paper yardstick only. It reads SEC Form 4 filings. US prices may be delayed. It does not change the crypto account.</p>
+  </div>
+
   <div class="card" id="year-pnl" style="margin-bottom: 20px; overflow-x: auto;">
     <h2 id="year-pnl-title">This year's closed P&amp;L</h2>
     <div id="year-pnl-body" style="color:var(--muted)">Loading…</div>
@@ -344,6 +350,29 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             : 'No shares yet. ';
           stocksEl.textContent = pot + (stocks.next_buy || '') + ' ' + holdings.join(' ')
             + ' ' + (stocks.delayed || 'US prices may be delayed.');
+        }
+        const insiderEl = document.getElementById('insider-body');
+        if (insiderEl) {
+          const book = data.insider || {};
+          const open = (book.open_positions || []).map(row => {
+            const names = (row.insiders || []).join(', ') || 'insiders';
+            const ret = row.return_pct == null ? 'no price yet' : Number(row.return_pct).toFixed(1) + '%';
+            const now = row.current_price == null ? 'no price yet' : '$' + Number(row.current_price).toFixed(2);
+            return row.symbol + ', ' + names + ', entered $' + Number(row.entry_price).toFixed(2)
+              + ', now ' + now + ', return ' + ret + '.';
+          });
+          const win = book.win_rate_pct == null ? 'no closed trades yet' : book.win_rate_pct + '% of closed trades won';
+          const potRet = book.return_pct == null ? 'no trades yet' : Number(book.return_pct).toFixed(1) + '%';
+          const spy = book.spy_return_pct == null
+            ? 'SPY comparison starts with the first trade'
+            : 'SPY ' + Number(book.spy_return_pct).toFixed(1) + '% over the same period';
+          const skipped = book.skipped_full
+            ? ' Skipped ' + book.skipped_full + ' signals because 10 positions were already open.'
+            : '';
+          insiderEl.textContent = (open.join(' ') || 'No open positions.')
+            + ' Closed trades: ' + (book.closed_count || 0) + ', ' + win + '.'
+            + ' Pot return ' + potRet + ', ' + spy + '.'
+            + skipped + ' ' + (book.schedule || '') + ' US prices may be delayed.';
         }
         const deskEl = document.getElementById('desk-results-body');
         if (deskEl) {
