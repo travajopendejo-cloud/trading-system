@@ -141,9 +141,8 @@ def refresh(force: bool = False) -> None:
     _FETCHED_AT = now
 
 
-def quote(symbol: str) -> dict:
-    """The last good mark. stale is true when this round did not refresh it."""
-    refresh()
+def cached_quote(symbol: str) -> dict:
+    """The mark already in memory. This does not download anything."""
     coin = coin_for(symbol)
     if coin is None:
         return {"price": None, "stale": True, "price_age_seconds": None, "source": None}
@@ -157,6 +156,12 @@ def quote(symbol: str) -> dict:
         "price_age_seconds": age,
         "source": row.get("source"),
     }
+
+
+def quote(symbol: str) -> dict:
+    """The last good mark. stale is true when this round did not refresh it."""
+    refresh()
+    return cached_quote(symbol)
 
 
 def export_marks() -> dict:
