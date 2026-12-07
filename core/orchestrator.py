@@ -20,6 +20,7 @@ from bots.swing_bot import SwingBot
 from core.allocation import portfolio_allocations, scale_sniper_config
 from core.btc_benchmark import MonthlyBtcBuyer
 from core.insider_cluster import InsiderBook, load_insider_config
+from core.peter_calls import PeterCalls
 from core.stock_benchmark import StockPot, load_stock_config
 from core.live_prices import cached_quote
 from core.live_prices import quote as live_quote
@@ -124,6 +125,7 @@ class Orchestrator:
             byte_cap=insider["daily_byte_cap"],
             min_interval=1.0 / insider["requests_per_second"],
         )
+        self.peter = PeterCalls(lambda: self.store)
         self._hyperliquid_task: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -301,6 +303,10 @@ class Orchestrator:
                 await asyncio.to_thread(self.insider.tick)
             except Exception as exc:
                 logger.warning("insider_tick_failed", error=str(exc))
+            try:
+                await asyncio.to_thread(self._tick_peter, True)
+            except Exception as exc:
+                logger.warning("peter_calls_failed", error=str(exc))
             await asyncio.sleep(60)
 
     def _refresh_marks(self) -> None:
@@ -446,6 +452,10 @@ class Orchestrator:
             self.insider.tick()
         except Exception as exc:
             logger.warning("insider_tick_failed", error=str(exc))
+        try:
+            self._tick_peter(False)
+        except Exception as exc:
+            logger.warning("peter_calls_failed", error=str(exc))
         daily_pnl = self._daily_pnl(marked_equity)
         drop = self.guard.portfolio_drawdown()
         drawdown = 0.0 if drop is None else round(max(0.0, -float(drop)), 4)
@@ -475,6 +485,7 @@ class Orchestrator:
             "benchmark": self._benchmark_status(marked_equity),
             "stocks": self.stocks.status(),
             "insider": self.insider.status(),
+            "peter_calls": self.peter.status(comparisons=self._peter_compare()),
         }
 
     def _tick_benchmark(self, book_equity: float | None) -> None:
@@ -488,6 +499,56 @@ class Orchestrator:
             datetime.now(timezone.utc),
             book_equity,
         )
+
+    def _tick_peter(self, refresh: bool) -> None:
+        """Score Peter's calls off marks already in memory. GitHub is polled from the loop only."""
+        from datetime import datetime, timezone
+
+        if refresh:
+            self.peter.refresh_file(datetime.now(timezone.utc))
+        self.peter.tick(datetime.now(timezone.utc), self._peter_quotes(), self._peter_compare())
+
+    def _peter_quotes(self) -> dict:
+        quotes = {}
+        for coin in ("BTC", "ETH", "SOL", "HYPE"):
+            row = cached_quote(coin)
+            price = row.get("price")
+            quotes[coin] = {"price": price, "stale": bool(row.get("stale")) or not price}
+        return quotes
+
+    def _trend_equity(self) -> float | None:
+        bot = self.bots.get("ensemble_trend")
+        if bot is None:
+            return None
+        equity = float(getattr(bot, "allocated_equity", 0) or 0)
+        if equity <= 0:
+            return None
+        total = 0.0
+        for symbol, weight in (getattr(bot, "weights", {}) or {}).items():
+            if abs(float(weight)) <= 1e-9:
+                continue
+            mark = cached_quote(symbol).get("price")
+            entry = (getattr(bot, "entry_prices", {}) or {}).get(symbol)
+            if not mark or not entry or float(mark) <= 0 or float(entry) <= 0:
+                continue
+            sized = coin_position(float(weight), equity, float(entry))
+            total += unrealized_pnl(sized["amount"], float(entry), float(mark))
+        return equity + total
+
+    def _peter_compare(self) -> dict:
+        desk = None
+        try:
+            desk = float(self.hyperliquid.mark_equity())
+        except Exception:
+            desk = None
+        benchmark = None
+        try:
+            page = self.benchmark.status(cached_quote("BTCUSDT").get("price"), None)
+            if page.get("value"):
+                benchmark = float(page["value"])
+        except Exception:
+            benchmark = None
+        return {"desk": desk, "trend": self._trend_equity(), "benchmark": benchmark}
 
     def _benchmark_status(self, book_equity: float | None) -> dict:
         quote = cached_quote("BTCUSDT")
