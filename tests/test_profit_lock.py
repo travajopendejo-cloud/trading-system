@@ -6,9 +6,12 @@ import pytest
 
 from bots.ensemble_trend_bot import (
     EnsembleTrendBot,
+    extreme_from_candles,
+    history_interval,
     profit_lock_floor,
     profit_lock_should_close,
 )
+from core.trade_log import describe_event
 from core.dashboard import DASHBOARD_HTML
 from core.state_store import StateStore
 
@@ -71,6 +74,41 @@ def test_first_live_mark_seeds_the_peak_and_does_not_close(tmp_path):
     store.close()
 
 
+def test_history_uses_one_minute_bars_only_while_the_gap_is_short():
+    assert history_interval(30 * 60 * 1000)[0] == "1m"
+    assert history_interval(20 * 24 * 3600 * 1000)[0] == "1h"
+    assert extreme_from_candles([[0, 10, 12, 7, 11, 1], [1, 10, 9, 8, 8, 1]], "short") == 7
+    assert extreme_from_candles([[0, 10, 12, 7, 11, 1], [1, 10, 15, 8, 8, 1]], "long") == 15
+
+
+def test_the_best_price_comes_from_candle_extremes_not_the_first_mark(tmp_path):
+    store = StateStore.sqlite(str(tmp_path / "paper.db"))
+    bot = _bot(store)
+    bot.weights = {"BTCUSDT": -0.2}
+    bot.entry_prices = {"BTCUSDT": 100.0}
+    bot.paper_orders = [{"symbol": "BTCUSDT", "date": "2026-12-01", "side": "sell", "usd": 1720, "price": 100}]
+    calls = {"n": 0}
+
+    def fetch(symbol, timeframe, limit, start_ms=None):
+        calls["n"] += 1
+        assert symbol == "BTCUSDT"
+        assert timeframe == "1h"
+        return [[start_ms or 0, 80, 90, 70, 85, 1]]
+
+    bot._candle_fetcher = fetch
+    now = datetime(2026, 12, 6, 9, tzinfo=timezone.utc)
+    # A short from 100 to a low of 70 is a 30% gain. Keeping 80% puts the floor at 76.
+    assert bot.protect_profits("BTCUSDT", 75.0, False, now) is False
+    assert calls["n"] == 1
+    assert bot.profit_peaks["BTCUSDT"]["best"] == 70
+    assert bot.profit_peaks["BTCUSDT"]["from_candles"] is True
+    assert bot.protect_profits("BTCUSDT", 75.0, False, now) is False
+    assert calls["n"] == 1
+    assert bot.protect_profits("BTCUSDT", 77.0, False, now) is True
+    assert bot.weights["BTCUSDT"] == 0
+    store.close()
+
+
 def test_exit_blocks_the_same_side_until_the_signal_resets_and_the_peak_reloads(tmp_path):
     store = StateStore.sqlite(str(tmp_path / "paper.db"))
     bot = _bot(store)
@@ -80,7 +118,14 @@ def test_exit_blocks_the_same_side_until_the_signal_resets_and_the_peak_reloads(
     bot.protect_profits("BTCUSDT", 80.0, False, now)
     assert bot.protect_profits("BTCUSDT", 87.0, False, now) is True
     assert bot.weights["BTCUSDT"] == 0.0
-    assert any(event.get("reason") == "profit_lock" and event.get("action") == "close" for event in store.trade_events())
+    locked = next(event for event in store.trade_events() if event.get("reason") == "profit_lock")
+    assert locked["action"] == "close"
+    assert locked["recorded_at"] == "2026-12-06T09:00:00Z"
+    assert locked["best_price"] == pytest.approx(80)
+    assert locked["floor_price"] == pytest.approx(84)
+    summary = describe_event(locked)
+    assert "best" in summary
+    assert "floor" in summary
     assert bot._apply_reentry_block({"BTCUSDT": -0.2, "ETHUSDT": 0.2})["BTCUSDT"] == 0.0
     armed = bot._apply_reentry_block({"BTCUSDT": 0.0, "ETHUSDT": 0.2})
     assert armed["BTCUSDT"] == 0.0

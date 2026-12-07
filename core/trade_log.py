@@ -51,11 +51,13 @@ def _event(
     backfilled: bool = False,
     event_key: str | None = None,
     recorded_at: str | None = None,
+    best_price: float | None = None,
+    floor_price: float | None = None,
 ) -> dict:
     stamp = recorded_at or _stamp(decision_date)
     key = event_key or "|".join([bot, decision_date or stamp, symbol, action, side])
     notional = abs(float(amount)) * float(price) if price else 0.0
-    return {
+    row = {
         "event_key": key,
         "recorded_at": stamp,
         "bot": bot,
@@ -68,7 +70,14 @@ def _event(
         "realized_pnl": None if realized_pnl is None else round(float(realized_pnl), 2),
         "reason": reason,
         "backfilled": bool(backfilled),
+        # New rows are sized at the entry. The migration skips them.
+        "pnl_basis": "entry",
     }
+    if best_price is not None and float(best_price) > 0:
+        row["best_price"] = round(float(best_price), 8)
+    if floor_price is not None and float(floor_price) > 0:
+        row["floor_price"] = round(float(floor_price), 8)
+    return row
 
 
 def _stamp(decision_date: str | None) -> str:
@@ -86,6 +95,12 @@ def _pnl(side: str, entry: float | None, price: float, coins: float) -> float | 
     return (float(price) - float(entry)) * float(coins)
 
 
+def _held_coins(weight: float, equity: float, entry: float | None, fill: float) -> float:
+    """Coins already on the book. They were sized at the entry, not at the exit."""
+    basis = float(entry) if entry and float(entry) > 0 else float(fill)
+    return _coins(weight, equity, basis)
+
+
 def events_for_weight_change(
     *,
     bot: str,
@@ -97,14 +112,21 @@ def events_for_weight_change(
     entry_price: float | None,
     reason: str,
     decision_date: str,
+    recorded_at: str | None = None,
+    best_price: float | None = None,
+    floor_price: float | None = None,
 ) -> list[dict]:
-    """One fill, as log rows. Tiny resizes return nothing. Opens and closes always return a row."""
+    """One fill, as log rows. Tiny resizes return nothing. Opens and closes always return a row.
+
+    Coins that leave the book are sized at the entry price. Sizing them at the
+    exit price overstated shorts after the price had fallen.
+    """
     if price <= 0:
         return []
     old_side = _side(old_weight)
     new_side = _side(new_weight)
-    old_amount = _coins(old_weight, equity, price)
-    new_amount = _coins(new_weight, equity, price)
+    old_amount = _held_coins(old_weight, equity, entry_price, price)
+    stamp = recorded_at
     if old_side and new_side and old_side != new_side:
         closing = _event(
             bot=bot,
@@ -116,17 +138,21 @@ def events_for_weight_change(
             reason="signal flip",
             decision_date=decision_date,
             realized_pnl=_pnl(old_side, entry_price, price, old_amount),
+            recorded_at=stamp,
+            best_price=best_price,
+            floor_price=floor_price,
         )
         opening = _event(
             bot=bot,
             symbol=symbol,
             side=new_side,
             action="open",
-            amount=new_amount,
+            amount=_coins(new_weight, equity, price),
             price=price,
             reason="signal flip",
             decision_date=decision_date,
             realized_pnl=None,
+            recorded_at=stamp,
         )
         return [closing, opening]
     if old_side is None and new_side:
@@ -136,7 +162,7 @@ def events_for_weight_change(
                 symbol=symbol,
                 side=new_side,
                 action="open",
-                amount=new_amount,
+                amount=_coins(new_weight, equity, price),
                 price=price,
                 reason=reason,
                 decision_date=decision_date,
@@ -155,28 +181,35 @@ def events_for_weight_change(
                 reason=reason,
                 decision_date=decision_date,
                 realized_pnl=_pnl(old_side, entry_price, price, old_amount),
+                recorded_at=stamp,
+                best_price=best_price,
+                floor_price=floor_price,
             )
         ]
     if old_side is None or new_side is None:
         return []
-    base = max(old_amount, new_amount)
-    if base <= 0 or abs(new_amount - old_amount) < base * RESIZE_FRACTION:
+    # The 1% band is a fraction of the weight. Comparing coins at two prices
+    # would turn a small add into a reduce after a big move.
+    base = max(abs(old_weight), abs(new_weight))
+    if base <= 0 or abs(abs(new_weight) - abs(old_weight)) < base * RESIZE_FRACTION:
         return []
-    if new_amount > old_amount:
+    if abs(new_weight) > abs(old_weight):
+        added = _coins(abs(new_weight) - abs(old_weight), equity, price)
         return [
             _event(
                 bot=bot,
                 symbol=symbol,
                 side=new_side,
                 action="increase",
-                amount=new_amount - old_amount,
+                amount=added,
                 price=price,
                 reason=reason,
                 decision_date=decision_date,
                 realized_pnl=None,
+                recorded_at=stamp,
             )
         ]
-    closed = old_amount - new_amount
+    closed = _held_coins(abs(old_weight) - abs(new_weight), equity, entry_price, price)
     return [
         _event(
             bot=bot,
@@ -188,6 +221,7 @@ def events_for_weight_change(
             reason=reason,
             decision_date=decision_date,
             realized_pnl=_pnl(old_side, entry_price, price, closed),
+            recorded_at=stamp,
         )
     ]
 
@@ -345,10 +379,130 @@ def describe_event(event: dict) -> str:
     pnl = event.get("realized_pnl")
     if pnl is not None and event.get("action") in ("reduce", "close"):
         sentence += f", realized ${float(pnl):,.2f}"
+    best = event.get("best_price")
+    floor = event.get("floor_price")
+    if best:
+        sentence += f", best {_price_text(float(best))}"
+    if floor:
+        sentence += f", floor {_price_text(float(floor))}"
     reason = (event.get("reason") or "").strip()
     if reason:
         sentence += f" — {reason}"
     return sentence
+
+
+def corrected_close_event(event: dict, cost_rate: float) -> dict | None:
+    """Resize one stored close that used the exit price as the coin count.
+
+    Profit-lock rows also pick up the standard exit cost. A rebalance reduce
+    already paid that cost in its fill, so only the coin count changes.
+    Returns None when the row is already on an entry basis or has no P&L to fix.
+    A dict with only pnl_basis means the coins were already right.
+    """
+    if str(event.get("pnl_basis") or "") == "entry":
+        return None
+    if event.get("bot") != "ensemble_trend":
+        return None
+    if event.get("action") not in ("close", "reduce"):
+        return None
+    pnl = event.get("realized_pnl")
+    if pnl is None:
+        return None
+    amount = float(event.get("amount") or 0)
+    price = float(event.get("price") or 0)
+    notional = float(event.get("notional_usd") or 0)
+    if amount <= 0 or price <= 0:
+        return None
+    side = str(event.get("side") or "")
+    if side == "short":
+        entry = price + float(pnl) / amount
+    elif side == "long":
+        entry = price - float(pnl) / amount
+    else:
+        return None
+    if entry <= 0:
+        return None
+    if notional <= 0:
+        notional = amount * price
+    # The bug stored coins = notional / exit, so notional and amount * price match.
+    if abs(notional - amount * price) / notional > 0.05:
+        return {"pnl_basis": "entry"}
+    correct_amount = notional / entry
+    if abs(correct_amount - amount) / amount < 0.001:
+        return {"pnl_basis": "entry"}
+    fill = price
+    if (event.get("reason") or "") == "profit_lock" and cost_rate and cost_rate > 0:
+        fill = price * (1.0 + float(cost_rate)) if side == "short" else price * (1.0 - float(cost_rate))
+    if side == "short":
+        correct_pnl = (entry - fill) * correct_amount
+    else:
+        correct_pnl = (fill - entry) * correct_amount
+    return {
+        "amount": round(correct_amount, 8),
+        "price": round(fill, 8),
+        "notional_usd": round(correct_amount * fill, 2),
+        "realized_pnl": round(correct_pnl, 2),
+        "pnl_basis": "entry",
+    }
+
+
+def migrate_realized_pnl(store, cost_rate: float) -> int:
+    """Correct stored ensemble closes once. Running it again changes nothing."""
+    blob = store.load_blob("realized_pnl_migration")
+    if not isinstance(blob, dict):
+        blob = {"version": 1, "events": {}}
+    done = blob.setdefault("events", {})
+    changed = False
+    updated = 0
+    for event in store.trade_events():
+        if event.get("bot") != "ensemble_trend":
+            continue
+        if event.get("action") not in ("close", "reduce"):
+            continue
+        if event.get("realized_pnl") is None:
+            continue
+        key = str(event.get("event_key") or "")
+        if not key:
+            continue
+        saved = done.get(key)
+        if isinstance(saved, dict) and saved.get("corrected"):
+            fix = saved["corrected"]
+            if _event_needs_fix(event, fix):
+                store.update_trade_event({**event, **fix})
+                updated += 1
+            continue
+        if isinstance(saved, dict) and saved.get("skipped"):
+            continue
+        if str(event.get("pnl_basis") or "") == "entry":
+            done[key] = {"skipped": True}
+            changed = True
+            continue
+        fix = corrected_close_event(event, cost_rate)
+        if not fix:
+            done[key] = {"skipped": True}
+            changed = True
+            continue
+        done[key] = {"original_pnl": event.get("realized_pnl"), "corrected": fix}
+        store.update_trade_event({**event, **fix})
+        updated += 1
+        changed = True
+    if changed or updated:
+        blob["version"] = 1
+        blob["cost_rate"] = float(cost_rate)
+        blob["note"] = (
+            "Ensemble closes were resized at the entry. "
+            "Profit-lock exits also pay fee_rate + slippage_rate. Rebalance reduces already included that cost."
+        )
+        store.save_blob("realized_pnl_migration", blob)
+    return updated
+
+
+def _event_needs_fix(event: dict, fix: dict) -> bool:
+    if str(event.get("pnl_basis") or "") != "entry":
+        return True
+    if fix.get("realized_pnl") is None or event.get("realized_pnl") is None:
+        return False
+    return abs(float(event["realized_pnl"]) - float(fix["realized_pnl"])) > 0.009
 
 
 def with_summary(event: dict) -> dict:

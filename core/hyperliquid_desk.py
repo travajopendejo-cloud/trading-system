@@ -429,10 +429,15 @@ class HyperliquidDesk:
                 }
             )
         wins = sum(1 for row in self.closed if row["pnl"] > 0)
+        realized = self.long_realized + self.short_realized
+        open_pnl = equity - self.cash
         return {
             "label": "Paper forward test",
             "equity": round(equity, 2),
+            "equity_includes_open_trades": True,
             "initial": self.initial,
+            "realized_pnl": round(realized, 2),
+            "open_pnl": round(open_pnl, 2),
             "long_pnl": round(long_pnl, 2),
             "short_pnl": round(short_pnl, 2),
             "win_rate_pct": None if not self.closed else round(100.0 * wins / len(self.closed), 1),

@@ -99,7 +99,8 @@ def test_status_reports_coin_amounts_and_marks_a_short_loss(monkeypatch):
     assert btc["mark_price"] == 70000
     loss = unrealized_pnl(-1680 / LIVE_PRICES["BTCUSDT"], LIVE_PRICES["BTCUSDT"], 70000)
     assert loss < 0
-    assert status["equity"] == 10_000 + loss
+    # The shared book rounds each bot to cents, the same figure the performance page uses.
+    assert status["equity"] == pytest.approx(10_000 + loss, abs=0.01)
     assert status["daily_pnl"] == status["equity"] - 10_000
     assert status["drawdown_pct"] > 0
     assert orchestrator.risk.equity == status["equity"]

@@ -140,6 +140,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <div class="card" id="desk-results" style="margin-bottom: 16px;">
     <h2>Hyperliquid desk</h2>
     <div id="desk-results-body" style="color:var(--muted)">Loading…</div>
+    <p class="refresh">Equity includes open trades. Realized P&L and open P&L are shown separately.</p>
   </div>
 
   <div class="card" id="benchmark" style="margin-bottom: 16px;">
@@ -427,6 +428,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             ? ' Last research ' + research.ran_at + '. Mode: ' + (desk.mode || research.mode || 'active') + '.'
             : ' Research has not run yet.';
           deskEl.textContent = 'Paper forward test. Equity $' + Number(desk.equity || 0).toFixed(2)
+            + ' including open trades.'
+            + ' Realized P&L $' + Number(desk.realized_pnl || 0).toFixed(2)
+            + '. Open P&L $' + Number(desk.open_pnl || 0).toFixed(2)
             + '. Long P&L $' + Number(desk.long_pnl || 0).toFixed(2)
             + '. Short P&L $' + Number(desk.short_pnl || 0).toFixed(2)
             + '. ' + win

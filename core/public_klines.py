@@ -36,6 +36,19 @@ def spot_symbol(symbol: str) -> str | None:
     return f"{base}{quote}"
 
 
+def market_symbol(symbol: str) -> str | None:
+    """SOL/USDT:USDT and SOLUSDT both name the Binance spot pair."""
+    text = str(symbol or "").upper().replace(" ", "")
+    if not text:
+        return None
+    if "/" in text:
+        return spot_symbol(text)
+    text = text.split(":")[0]
+    if text.endswith("USDT") and len(text) > 4:
+        return text
+    return None
+
+
 def parse_binance_klines(rows: list) -> list[list]:
     """Binance kline rows to [time, open, high, low, close, volume]."""
     candles = []
@@ -55,19 +68,29 @@ def parse_binance_klines(rows: list) -> list[list]:
     return candles
 
 
-def fetch_public_klines(symbol: str, timeframe: str = "15m", limit: int = 200) -> list[list]:
-    pair = spot_symbol(symbol)
+def fetch_public_klines(
+    symbol: str,
+    timeframe: str = "15m",
+    limit: int = 200,
+    start_ms: int | None = None,
+) -> list[list]:
+    """One public candle request. Hourly history for a few weeks fits in one call."""
+    pair = market_symbol(symbol)
     interval = _INTERVALS.get(timeframe)
     if not pair or not interval:
         return []
     safe_limit = min(max(int(limit), 1), 1000)
-    query = urllib.parse.urlencode({"symbol": pair, "interval": interval, "limit": safe_limit})
+    params = {"symbol": pair, "interval": interval, "limit": safe_limit}
+    if start_ms is not None and int(start_ms) > 0:
+        params["startTime"] = int(start_ms)
+    query = urllib.parse.urlencode(params)
     request = urllib.request.Request(
         f"{PUBLIC_KLINE_URL}?{query}",
         headers={"User-Agent": "trading-system", "Accept": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=12) as response:
-        payload = json.loads(response.read().decode())
+    from core.outbound import read_http
+
+    payload = json.loads(read_http(request, 12).decode() or "null")
     if not isinstance(payload, list):
         return []
     return parse_binance_klines(payload)

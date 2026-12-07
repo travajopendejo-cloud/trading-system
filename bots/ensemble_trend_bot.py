@@ -53,6 +53,41 @@ def best_price(side: str, previous: float | None, mark: float) -> float:
     return max(float(previous), float(mark))
 
 
+# One candle request. 1m is used only while the gap is under 1,000 minutes.
+_CANDLE_REFRESH_MS = 10 * 60 * 1000
+
+
+def history_interval(span_ms: int) -> tuple[str, int]:
+    """1-minute bars for a short gap. Hourly bars once the trade is older than that."""
+    span = max(int(span_ms), 60_000)
+    minutes = min(1000, int(span / 60_000) + 2)
+    if minutes <= 1000 and span <= 1000 * 60_000:
+        return "1m", minutes
+    hours = min(1000, int(span / 3_600_000) + 2)
+    return "1h", max(hours, 1)
+
+
+def extreme_from_candles(candles: list, side: str) -> float | None:
+    """Lowest low for a short, highest high for a long."""
+    best = None
+    for row in candles or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 4:
+            continue
+        try:
+            price = float(row[3] if side == "short" else row[2])
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        if best is None:
+            best = price
+        elif side == "short":
+            best = min(best, price)
+        else:
+            best = max(best, price)
+    return best
+
+
 def profit_lock_floor(side: str, entry: float, best: float, activate: float, keep: float) -> float | None:
     """Price that banks `keep` of the best gain. None until the gain reaches `activate`."""
     peak = open_profit_pct(side, entry, best)
@@ -125,11 +160,16 @@ class EnsembleTrendBot:
         self.weights = dict(saved.get("weights") or {})
         self.last_prices = dict(saved.get("prices") or {})
         self.entry_prices = {key: float(value) for key, value in (saved.get("entry_prices") or {}).items()}
-        self.profit_peaks = {
-            symbol: {"side": str(row.get("side") or ""), "best": float(row["best"])}
-            for symbol, row in (saved.get("profit_peaks") or {}).items()
-            if isinstance(row, dict) and row.get("best")
-        }
+        self.profit_peaks = {}
+        for symbol, row in (saved.get("profit_peaks") or {}).items():
+            if not isinstance(row, dict) or not row.get("best"):
+                continue
+            item = {"side": str(row.get("side") or ""), "best": float(row["best"])}
+            if row.get("from_candles"):
+                item["from_candles"] = True
+            if row.get("checked_at"):
+                item["checked_at"] = int(row["checked_at"])
+            self.profit_peaks[symbol] = item
         self.reentry_block = {
             symbol: {"side": str(row.get("side") or ""), "armed": bool(row.get("armed")), "exit_date": row.get("exit_date")}
             for symbol, row in (saved.get("reentry_block") or {}).items()
@@ -349,7 +389,11 @@ class EnsembleTrendBot:
         return chosen
 
     def protect_profits(self, symbol: str, mark: float | None, stale: bool, now=None) -> bool:
-        """Update the best price, or close the whole position. A stale mark does nothing."""
+        """Update the best price from candle extremes, or close the whole position.
+
+        A stale mark does nothing. The first good mark is not the best price:
+        the low (short) or high (long) since entry is, when those candles load.
+        """
         if stale or mark is None or float(mark) <= 0:
             return False
         weight = float(self.weights.get(symbol, 0) or 0)
@@ -361,21 +405,93 @@ class EnsembleTrendBot:
             return False
         mark = float(mark)
         entry = float(entry)
-        state = self.profit_peaks.get(symbol)
-        if not state or state.get("side") != side or state.get("best") is None:
-            self.profit_peaks[symbol] = {"side": side, "best": mark}
-            self._persist()
-            return False
-        previous = float(state["best"])
-        best = best_price(side, previous, mark)
+        from datetime import datetime, timezone
+
+        moment = now or datetime.now(timezone.utc)
+        if getattr(moment, "tzinfo", None) is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        now_ms = int(moment.timestamp() * 1000)
+        old = dict(self.profit_peaks.get(symbol) or {})
+        if old.get("side") not in (None, "", side):
+            old = {}
+        state = dict(old)
+        best = None if state.get("best") is None else float(state["best"])
+        checked = int(state.get("checked_at") or 0)
+        if now_ms - checked >= _CANDLE_REFRESH_MS:
+            if state.get("from_candles") and checked:
+                start_ms = checked
+            else:
+                start_ms = self._entry_ms(symbol)
+            if start_ms is not None and start_ms < now_ms:
+                extreme = self._safe_extreme(symbol, side, int(start_ms), now_ms)
+                state["checked_at"] = now_ms
+                if extreme is not None and extreme > 0:
+                    best = best_price(side, best, extreme)
+                    state["from_candles"] = True
+        best = best_price(side, best, mark)
+        state["side"] = side
         state["best"] = best
+        changed = (
+            old.get("best") is None
+            or float(old.get("best")) != float(best)
+            or bool(old.get("from_candles")) != bool(state.get("from_candles"))
+        )
+        self.profit_peaks[symbol] = state
         activate, keep = self._lock_settings()
         if profit_lock_should_close(side, entry, mark, best, activate, keep):
-            self._close_profit_lock(symbol, side, mark, entry, now)
+            self._close_profit_lock(symbol, side, mark, entry, moment, best)
             return True
-        if best != previous:
+        if changed:
             self._persist()
         return False
+
+    def _entry_ms(self, symbol: str) -> int | None:
+        """When the fill happened. A daily bar's fill is that bar's close."""
+        from datetime import datetime, timedelta, timezone
+
+        earliest = None
+        for order in self.paper_orders:
+            if order.get("symbol") != symbol:
+                continue
+            text = str(order.get("date") or "")
+            if len(text) < 10:
+                continue
+            try:
+                if len(text) >= 10 and "T" not in text[:11]:
+                    # The bar is labeled by its open. The paper fill is the close.
+                    moment = datetime.strptime(text[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                    moment = moment + timedelta(days=1)
+                else:
+                    moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if earliest is None or moment < earliest:
+                earliest = moment
+        if earliest is None:
+            return None
+        if earliest.tzinfo is None:
+            earliest = earliest.replace(tzinfo=timezone.utc)
+        return int(earliest.timestamp() * 1000)
+
+    def _safe_extreme(self, symbol: str, side: str, start_ms: int, now_ms: int) -> float | None:
+        fetch = getattr(self, "_candle_fetcher", None)
+        if fetch is None:
+            from core.public_klines import fetch_public_klines
+
+            fetch = fetch_public_klines
+        interval, limit = history_interval(now_ms - start_ms)
+        try:
+            rows = fetch(symbol, interval, limit, start_ms)
+        except TypeError:
+            try:
+                rows = fetch(symbol, interval, limit)
+            except Exception as exc:
+                logger.warning("profit_lock_candles_failed %s", exc)
+                return None
+        except Exception as exc:
+            logger.warning("profit_lock_candles_failed %s", exc)
+            return None
+        return extreme_from_candles(rows or [], side)
 
     def profit_lock_view(self, symbol: str) -> dict:
         """Floor price and a plain sentence for the dashboard. Empty until the lock is on."""
@@ -404,13 +520,20 @@ class EnsembleTrendBot:
             )
         return {"floor_price": round(floor, 8), "profit_lock": sentence}
 
-    def _close_profit_lock(self, symbol: str, side: str, mark: float, entry: float, now) -> None:
+    def _close_profit_lock(self, symbol: str, side: str, mark: float, entry: float, now, best: float) -> None:
         from datetime import datetime, timezone
 
         moment = now or datetime.now(timezone.utc)
         if getattr(moment, "tzinfo", None) is None:
             moment = moment.replace(tzinfo=timezone.utc)
-        day = moment.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        moment = moment.astimezone(timezone.utc)
+        day = moment.strftime("%Y-%m-%d")
+        stamp = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+        activate, keep = self._lock_settings()
+        floor = profit_lock_floor(side, entry, float(best), activate, keep)
+        # The same exit cost as a daily close: fee plus slippage, on the worse side of the mark.
+        cost = self._params().cost
+        fill = mark * (1.0 + cost) if side == "short" else mark * (1.0 - cost)
         old_weight = float(self.weights.get(symbol, 0) or 0)
         self._log_events.extend(
             events_for_weight_change(
@@ -419,10 +542,13 @@ class EnsembleTrendBot:
                 old_weight=old_weight,
                 new_weight=0.0,
                 equity=book_equity(self.allocated_equity, self.equity),
-                price=mark,
+                price=fill,
                 entry_price=entry,
                 reason="profit_lock",
                 decision_date=day,
+                recorded_at=stamp,
+                best_price=float(best),
+                floor_price=floor,
             )
         )
         self.paper_orders.append(
@@ -430,7 +556,7 @@ class EnsembleTrendBot:
                 "symbol": symbol,
                 "side": "buy" if side == "short" else "sell",
                 "usd": round(abs(old_weight) * book_equity(self.allocated_equity, self.equity), 2),
-                "price": mark,
+                "price": fill,
                 "signal_price": mark,
                 "mode": "paper",
                 "date": day,
