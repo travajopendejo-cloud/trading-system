@@ -160,6 +160,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <p class="refresh">A paper yardstick only. It reads SEC Form 4 filings. US prices may be delayed. It does not change the crypto account.</p>
   </div>
 
+  <div class="card" id="peter-calls" style="margin-bottom: 16px;">
+    <h2>Peter's calls vs the bot</h2>
+    <div id="peter-calls-body" style="color:var(--muted)">Loading…</div>
+    <p class="refresh">Paper only. Need 20-30 closed calls before this means much. It does not change the crypto account.</p>
+  </div>
+
   <div class="card" id="year-pnl" style="margin-bottom: 20px; overflow-x: auto;">
     <h2 id="year-pnl-title">This year's closed P&amp;L</h2>
     <div id="year-pnl-body" style="color:var(--muted)">Loading…</div>
@@ -373,6 +379,41 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             + ' Closed trades: ' + (book.closed_count || 0) + ', ' + win + '.'
             + ' Pot return ' + potRet + ', ' + spy + '.'
             + skipped + ' ' + (book.schedule || '') + ' US prices may be delayed.';
+        }
+        const peterEl = document.getElementById('peter-calls-body');
+        if (peterEl) {
+          const peter = data.peter_calls || {};
+          const money = (value) => value == null ? '—' : '$' + Number(value).toFixed(2);
+          const pct = (value) => value == null ? 'not measured yet' : Number(value).toFixed(1) + '%';
+          const openCalls = (peter.open_calls || []).map(row =>
+            row.symbol + ' ' + row.side + ', entered ' + money(row.entry) + ', now ' + money(row.mark)
+            + ', P&L ' + money(row.pnl) + '.'
+          );
+          const closedCalls = (peter.closed_calls || []).map(row =>
+            row.symbol + ' ' + row.side + ' closed, P&L ' + money(row.pnl)
+            + ', ' + (row.r == null ? 'no R' : Number(row.r).toFixed(2) + 'R') + '.'
+          );
+          const bad = (peter.invalid_calls || []).map(row =>
+            (row.symbol || row.id || 'A call') + ': ' + row.reason + '.'
+          );
+          const compare = peter.comparison || {};
+          const wins = peter.win_rate_pct == null ? 'no closed calls yet' : peter.win_rate_pct + '% won';
+          const avg = peter.average_r == null ? 'no average R yet' : 'average R ' + Number(peter.average_r).toFixed(2);
+          const halt = peter.halted ? ' The pot is down 30%, so new calls are paused.' : '';
+          peterEl.textContent = 'Equity ' + money(peter.equity) + ' of ' + money(peter.budget)
+            + ', return ' + pct(peter.return_pct) + '. '
+            + (openCalls.join(' ') || 'No open calls.') + ' '
+            + 'Closed ' + (peter.closed_count || 0) + ' calls, ' + wins + ', ' + avg + '. '
+            + closedCalls.join(' ') + ' '
+            + (bad.join(' ') ? 'Not taken: ' + bad.join(' ') + ' ' : '')
+            + 'Since ' + (peter.started_at || 'the start')
+            + ', this pot is ' + pct(peter.return_pct)
+            + '. The Hyperliquid desk is ' + pct(compare.desk_return_pct)
+            + ', the trend bot is ' + pct(compare.trend_return_pct)
+            + ', and the Bitcoin buyer is ' + pct(compare.benchmark_return_pct) + '. '
+            + (peter.funding || 'Funding is ignored.')
+            + halt
+            + ' Need 20-30 closed calls before this means much.';
         }
         const deskEl = document.getElementById('desk-results-body');
         if (deskEl) {
