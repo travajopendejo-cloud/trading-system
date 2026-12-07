@@ -18,6 +18,15 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _optional_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class StateStore:
     def __init__(self, mode: str, connection: Any | None = None) -> None:
         self.mode = mode
@@ -117,7 +126,10 @@ class StateStore:
                 notional_usd REAL NOT NULL,
                 realized_pnl REAL,
                 reason TEXT,
-                backfilled INTEGER NOT NULL
+                backfilled INTEGER NOT NULL,
+                pnl_basis TEXT,
+                best_price REAL,
+                floor_price REAL
             )
             """,
         ]
@@ -134,6 +146,7 @@ class StateStore:
             for statement in statements:
                 self._exec(statement)
             self._commit()
+            self._add_trade_columns()
 
     def touch_heartbeat(self) -> str:
         stamp = _now()
@@ -391,14 +404,17 @@ class StateStore:
                     None if event.get("realized_pnl") is None else float(event["realized_pnl"]),
                     str(event.get("reason") or ""),
                     1 if event.get("backfilled") else 0,
+                    str(event.get("pnl_basis") or ""),
+                    None if event.get("best_price") in (None, "") else float(event["best_price"]),
+                    None if event.get("floor_price") in (None, "") else float(event["floor_price"]),
                 )
                 if self.mode == "sqlite":
                     self._exec(
                         """
                         INSERT OR IGNORE INTO trade_events
                         (event_key, recorded_at, bot, symbol, side, action, amount, price,
-                         notional_usd, realized_pnl, reason, backfilled)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         notional_usd, realized_pnl, reason, backfilled, pnl_basis, best_price, floor_price)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         values,
                     )
@@ -407,8 +423,8 @@ class StateStore:
                         """
                         INSERT INTO trade_events
                         (event_key, recorded_at, bot, symbol, side, action, amount, price,
-                         notional_usd, realized_pnl, reason, backfilled)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                         notional_usd, realized_pnl, reason, backfilled, pnl_basis, best_price, floor_price)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (event_key) DO NOTHING
                         """,
                         values,
@@ -422,7 +438,8 @@ class StateStore:
         else:
             sql = """
                     SELECT event_key, recorded_at, bot, symbol, side, action, amount, price,
-                           notional_usd, realized_pnl, reason, backfilled
+                           notional_usd, realized_pnl, reason, backfilled, pnl_basis,
+                           best_price, floor_price
                     FROM trade_events
                     ORDER BY recorded_at DESC, event_key DESC
                     """
@@ -447,6 +464,9 @@ class StateStore:
                     "realized_pnl": row[9],
                     "reason": row[10],
                     "backfilled": row[11],
+                    "pnl_basis": row[12] if len(row) > 12 else "",
+                    "best_price": row[13] if len(row) > 13 else None,
+                    "floor_price": row[14] if len(row) > 14 else None,
                 }
                 rows.append(item)
         rows.sort(key=lambda item: (str(item.get("recorded_at") or ""), str(item.get("event_key") or "")), reverse=True)
@@ -469,9 +489,68 @@ class StateStore:
                     "realized_pnl": None if pnl is None else float(pnl),
                     "reason": item.get("reason") or "",
                     "backfilled": bool(item.get("backfilled")),
+                    "pnl_basis": item.get("pnl_basis") or "",
+                    "best_price": _optional_float(item.get("best_price")),
+                    "floor_price": _optional_float(item.get("floor_price")),
                 }
             )
         return cleaned
+
+    def update_trade_event(self, event: dict[str, Any]) -> None:
+        """Replace the coins, fill, and P&L of one stored row. The key stays put."""
+        key = str(event.get("event_key") or "")
+        if not key:
+            return
+        if not self.enabled:
+            saved = self._memory.setdefault("trade_events", {})
+            current = saved.get(key)
+            if current is None:
+                return
+            current.update(event)
+            return
+        values = (
+            float(event.get("amount") or 0),
+            float(event.get("price") or 0),
+            float(event.get("notional_usd") or 0),
+            None if event.get("realized_pnl") is None else float(event["realized_pnl"]),
+            str(event.get("pnl_basis") or ""),
+            _optional_float(event.get("best_price")),
+            _optional_float(event.get("floor_price")),
+            key,
+        )
+        with self._lock:
+            self._exec(
+                """
+                UPDATE trade_events
+                SET amount = ?, price = ?, notional_usd = ?, realized_pnl = ?,
+                    pnl_basis = ?, best_price = ?, floor_price = ?
+                WHERE event_key = ?
+                """,
+                values,
+            )
+            self._commit()
+
+    def _add_trade_columns(self) -> None:
+        """Old databases predate the entry-basis columns. Adding them is safe to repeat."""
+        wanted = (("pnl_basis", "TEXT"), ("best_price", "REAL"), ("floor_price", "REAL"))
+        if self.mode == "sqlite":
+            rows = self._fetchall("PRAGMA table_info(trade_events)", ())
+            have = set()
+            for row in rows:
+                have.add(row["name"] if isinstance(row, sqlite3.Row) else row[1])
+        else:
+            rows = self._fetchall(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'trade_events'",
+                (),
+            )
+            have = set()
+            for row in rows:
+                have.add(row["column_name"] if isinstance(row, sqlite3.Row) else row[0])
+        for name, kind in wanted:
+            if name in have:
+                continue
+            self._exec(f"ALTER TABLE trade_events ADD COLUMN {name} {kind}")
+        self._commit()
 
     def _exec(self, sql: str, params: tuple = ()) -> None:
         self._conn.execute(self._translate(sql), params)

@@ -48,6 +48,11 @@ def test_results_card_shows_long_and_short_pnl_fees_and_funding():
     assert "Long P&L" not in DASHBOARD_HTML or "desk-results-body" in DASHBOARD_HTML
     assert "Paper forward test" in DASHBOARD_HTML
     assert 'id="desk-results-body"' in DASHBOARD_HTML
+    assert "including open trades" in DASHBOARD_HTML
+    assert "Realized P&L" in DASHBOARD_HTML
+    assert "Open P&L" in DASHBOARD_HTML
+    assert page["equity_includes_open_trades"] is True
+    assert page["equity"] == pytest.approx(page["initial"] + page["realized_pnl"] + page["open_pnl"], abs=0.05)
 
 
 def test_allocation_moves_one_thousand_from_trend_to_the_desk():

@@ -26,7 +26,13 @@ from core.live_prices import quote as live_quote
 from core.hyperliquid_desk import HyperliquidDesk
 from core.hyperliquid_research import maybe_run as maybe_run_research
 from core.positions import coin_position, entry_from_orders, unrealized_pnl
-from core.trade_log import backfill_open_event, later_resize_date, reconcile_size_event, with_summary
+from core.trade_log import (
+    backfill_open_event,
+    later_resize_date,
+    migrate_realized_pnl,
+    reconcile_size_event,
+    with_summary,
+)
 from core.performance import calendar_pnl, summarize
 from core.portfolio_guard import PortfolioGuard
 from core.state_store import StateStore
@@ -394,7 +400,7 @@ class Orchestrator:
                     "entry_price": pos.entry_price,
                 })
         self._refresh_marks()
-        weighted, unrealized = self._weight_positions()
+        weighted, _unrealized = self._weight_positions()
         positions.extend(weighted)
 
         # Closed trades history
@@ -423,18 +429,11 @@ class Orchestrator:
         closed_trades.sort(key=lambda row: row.get("closed_at") or "", reverse=True)
         closed_trades = closed_trades[:15]
 
-        closed = 0.0
-        if self.risk is not None:
-            closed = sum(float(trade.pnl) for trade in self.risk.closed_trades)
         for row in self.hyperliquid.status().get("positions") or []:
             positions.append(row)
-        sniper_pnl = 0.0
-        if service is not None:
-            sniper_risk = getattr(getattr(service, "sniper", None), "risk", None)
-            if sniper_risk is not None:
-                sniper_pnl = float(sniper_risk.capital) - float(sniper_risk.initial_capital)
-        desk_pnl = self.hyperliquid.mark_equity() - self.hyperliquid.initial
-        marked_equity = self.initial_equity + closed + sniper_pnl + unrealized + desk_pnl
+        # Same marked equity as /api/performance. Realized P&L is the trade log,
+        # including ensemble closes the old risk manager never recorded.
+        marked_equity = self._marked_books()[2]
         self._sync_guard(marked_equity)
         equity = marked_equity
         self._tick_benchmark(marked_equity)
@@ -625,6 +624,8 @@ class Orchestrator:
         self._runtime_ready = True
         self._restore_baseline()
         self._restore_marks()
+        self._migrate_realized_pnl()
+        self._rebase_saved_daily_open()
 
     def _account_already_running(self) -> bool:
         if self.store is None:
@@ -652,7 +653,11 @@ class Orchestrator:
     def _save_baseline(self) -> None:
         if self.store is None or getattr(self, "_pnl_open", None) is None:
             return
-        payload = {"day": self._pnl_day, "open_equity": round(float(self._pnl_open), 2)}
+        payload = {
+            "day": self._pnl_day,
+            "open_equity": round(float(self._pnl_open), 2),
+            "trade_log_basis": True,
+        }
         if payload == getattr(self, "_baseline_saved", None):
             return
         self._baseline_saved = payload
@@ -705,6 +710,8 @@ class Orchestrator:
             self.guard.peak = max(float(self.initial_equity), equity)
         change = equity - float(self.initial_equity)
         self.guard.note_account(equity, change)
+        if marked_equity is not None:
+            self._rebase_peak_once(equity)
         if self.risk is not None:
             self.risk.equity = equity
             self.risk.peak_equity = max(float(self.risk.peak_equity), float(self.initial_equity), equity)
@@ -838,9 +845,120 @@ class Orchestrator:
             total += unrealized_pnl(sized["amount"], float(entry), float(mark))
         return total
 
-    def get_performance(self) -> dict:
-        """Closed-trade results for the performance page."""
-        self._refresh_marks()
+    def _ensemble_cost_rate(self) -> float:
+        """Fee plus slippage for one side. Profit-lock exits pay the same cost as a daily close."""
+        bot = self.bots.get("ensemble_trend")
+        params = getattr(bot, "_params", None)
+        if callable(params):
+            try:
+                return float(params().cost)
+            except Exception:
+                pass
+        from core.config import load_bot_config
+
+        raw = load_bot_config("config/ensemble_trend.yaml").parameters or {}
+        return float(raw.get("fee_rate", 0.001)) + float(raw.get("slippage_rate", 0.001))
+
+    def _migrate_realized_pnl(self) -> None:
+        if self.store is None:
+            return
+        try:
+            migrate_realized_pnl(self.store, self._ensemble_cost_rate())
+        except Exception as exc:
+            logger.warning("realized_pnl_migration_failed", error=str(exc))
+
+    def _rebase_saved_daily_open(self) -> None:
+        """The stored day-open used the old equity, which omitted trend closes.
+
+        Adds trend P&L booked before that day, once. Today's closes stay in today's P&L.
+        """
+        if self.store is None:
+            return
+        saved = self.store.load_blob("daily_baseline")
+        if not isinstance(saved, dict) or saved.get("trade_log_basis"):
+            return
+        if saved.get("open_equity") is None or not saved.get("day"):
+            return
+        day = str(saved["day"])
+        extra = 0.0
+        try:
+            events = self.store.trade_events()
+        except Exception:
+            events = []
+        for event in events:
+            if event.get("bot") != "ensemble_trend":
+                continue
+            if event.get("action") not in ("close", "reduce"):
+                continue
+            if event.get("realized_pnl") is None:
+                continue
+            if str(event.get("recorded_at") or "")[:10] >= day:
+                continue
+            extra += float(event["realized_pnl"])
+        payload = {
+            "day": day,
+            "open_equity": round(float(saved["open_equity"]) + extra, 2),
+            "trade_log_basis": True,
+        }
+        self._pnl_day = day
+        self._pnl_open = float(payload["open_equity"])
+        self._baseline_saved = payload
+        self.store.save_blob("daily_baseline", payload)
+
+    def _rebase_peak_once(self, equity: float) -> None:
+        """Keep the marked high-water mark when the corrected book is still near it.
+
+        Bar-by-bar account history is not stored. The persisted peak is the best
+        high of the old mark-to-market equity. Closed trend gains were missing
+        from equity, not from that high. If that peak would still cut size in
+        half after the correction, it is not a usable high, so the peak becomes
+        the corrected equity instead.
+        """
+        if self.store is None or equity <= 0:
+            return
+        saved = self.store.load_blob("equity_peak_basis")
+        if isinstance(saved, dict) and saved.get("version") == 1:
+            return
+        previous = float(self.guard.peak or 0)
+        chosen = max(previous, float(equity))
+        drop = (chosen - float(equity)) / chosen if chosen > 0 else 0.0
+        if drop >= 0.10:
+            chosen = float(equity)
+            note = (
+                "Peak set to corrected equity. The stored peak still implied a 10% drop, "
+                "and the old equity curve cannot be rebuilt bar by bar."
+            )
+        else:
+            note = (
+                "Kept the persisted peak. It is the high of marked equity. "
+                "Corrected equity puts closed trend gains back, so the drop from this peak is the real one."
+            )
+        self.guard.peak = chosen
+        if self.risk is not None and float(self.risk.peak_equity) > chosen:
+            self.risk.peak_equity = chosen
+        self.store.save_blob(
+            "equity_peak_basis",
+            {
+                "version": 1,
+                "peak": round(chosen, 2),
+                "equity": round(float(equity), 2),
+                "previous_peak": round(previous, 2),
+                "note": note,
+            },
+        )
+
+    def _sniper_open_pnl(self, combined: list[dict]) -> float:
+        """Open sniper P&L. Closed sniper trades are already in the trade log."""
+        service = getattr(self, "meme_sniper", None)
+        risk = getattr(getattr(service, "sniper", None), "risk", None)
+        if risk is None:
+            return 0.0
+        total = float(risk.capital) - float(risk.initial_capital)
+        logged = sum(float(item["pnl"]) for item in combined if item.get("bot") == "meme_sniper")
+        return total - logged
+
+    def _marked_books(self) -> tuple[list[dict], list[dict], float]:
+        """Bot reports and the one account equity both pages show."""
         rows = self.allocation_rows()
         grouped: dict[str, list[dict]] = {row["key"]: [] for row in rows}
         combined = self._closed_for_reports()
@@ -874,22 +992,37 @@ class Orchestrator:
                 report["equity"] = round(equity, 2)
                 report["total_pnl"] = round(equity - float(report["starting_equity"]), 2)
         for report in bots:
-            bot = self.bots.get(report["key"])
-            if bot is None or report["key"] == "hyperliquid":
+            if report["key"] == "hyperliquid":
                 continue
-            extra = self._bot_unrealized(bot)
-            if extra:
+            if report["key"] == "meme_sniper":
+                extra = self._sniper_open_pnl(combined)
+            else:
+                bot = self.bots.get(report["key"])
+                extra = 0.0 if bot is None else self._bot_unrealized(bot)
+            if abs(extra) >= 0.005:
                 report["equity"] = round(float(report["equity"]) + extra, 2)
                 report["total_pnl"] = round(float(report["equity"]) - float(report["starting_equity"]), 2)
+        marked = round(
+            self.initial_equity + sum(float(report["equity"]) - float(report["starting_equity"]) for report in bots),
+            2,
+        )
+        return bots, combined, marked
+
+    def get_performance(self) -> dict:
+        """Closed-trade results for the performance page."""
+        self._ensure_runtime_state()
+        self._refresh_marks()
+        self._weight_positions()
+        rows = self.allocation_rows()
+        bots, combined, marked = self._marked_books()
         portfolio = summarize("Whole portfolio", self.initial_equity, combined)
-        marked = self.initial_equity + sum(float(report["equity"]) - float(report["starting_equity"]) for report in bots)
-        portfolio["equity"] = round(marked, 2)
+        portfolio["equity"] = marked
         portfolio["total_pnl"] = round(marked - self.initial_equity, 2)
         sniper_pct = next((row["pct"] for row in rows if row["key"] == "meme_sniper"), 0.0)
         from backtest.harness import load_report
 
         backtests = load_report() or {}
-        self._sync_guard()
+        self._sync_guard(marked)
         return {
             "mode": "paper",
             "portfolio": portfolio,
