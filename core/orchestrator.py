@@ -74,8 +74,13 @@ class _MemeSniperAdapter:
 
 # The morning of 5 Dec 2026 the process restarted and daily P&L was measured
 # from $10,000. Before that restart the account was $10,759 with a daily P&L of $55,
-# so the day's open was $10,704.
+# so the day's open was $10,704. Both figures are account equity from before the
+# bad meme fills. They are not a guess at a later high.
 KNOWN_DAY_OPEN = {"2026-12-05": 10704.0}
+RECORDED_ACCOUNT_LEVELS = (
+    ("2026-12-05T00:00:00Z", 10759.0),
+    ("2026-12-05T00:00:00Z", 10704.0),
+)
 
 
 def bot_class(name: str):
@@ -1089,15 +1094,18 @@ class Orchestrator:
             logger.warning("meme_price_reload_failed", error=str(exc))
 
     def _rebase_meme_peak(self, equity: float) -> None:
-        """Put the high-water mark back on the corrected trade history.
+        """Set the high-water mark from the corrected account history.
 
-        Bogus meme fills lifted the stored peak. Leaving it there would show a
-        huge drawdown after the correction and the guard would go to cash.
+        Realized closes miss mark-to-market highs. Snapshots and the recorded
+        5 Dec levels are included. Fake meme profit is removed only from points
+        after those fills. A real earlier high is never lowered, and a peak that
+        is just the fake profit is not kept. Running this again does not move
+        the peak down.
         """
         if self.store is None or equity <= 0:
             return
         saved = self.store.load_blob("equity_peak_basis")
-        if isinstance(saved, dict) and int(saved.get("version") or 0) >= 2:
+        if isinstance(saved, dict) and int(saved.get("version") or 0) >= 3:
             return
         migration = self.store.load_blob("meme_price_migration")
         corrected = []
@@ -1109,26 +1117,53 @@ class Orchestrator:
             ]
         if not corrected:
             return
-        from core.meme_price_fix import equity_peak_from_history
+        from core.meme_price_fix import choose_drawdown_peak, corrected_account_points, fake_pnl_total
 
-        history = equity_peak_from_history(self.store.trade_events(), self.initial_equity)
-        chosen = max(float(history), float(equity))
+        try:
+            snapshots = self.store.equity_rows()
+        except Exception:
+            snapshots = []
+        honest_points = corrected_account_points(
+            self.store.trade_events(),
+            self.initial_equity,
+            snapshots,
+            list(RECORDED_ACCOUNT_LEVELS),
+            corrected,
+            current_equity=float(equity),
+        )
+        honest = max(honest_points) if honest_points else float(equity)
+        fake = fake_pnl_total(corrected)
+        stored = [float(self.guard.peak or 0)]
+        if self.risk is not None:
+            stored.append(float(self.risk.peak_equity or 0))
+        if isinstance(saved, dict):
+            stored.append(float(saved.get("peak") or 0))
+            stored.append(float(saved.get("previous_peak") or 0))
+        chosen = max(choose_drawdown_peak(honest, stored, fake), honest, float(equity))
         previous = float(self.guard.peak or 0)
         self.guard.peak = chosen
         self.guard.equity = float(equity)
         if self.risk is not None:
             self.risk.peak_equity = chosen
             self.risk.equity = float(equity)
+        scopes = sorted({str(row.get("scope") or "") for row in snapshots if isinstance(row, dict)})
         self.store.save_blob(
             "equity_peak_basis",
             {
-                "version": 2,
+                "version": 3,
                 "peak": round(chosen, 2),
                 "equity": round(float(equity), 2),
                 "previous_peak": round(previous, 2),
+                "honest_peak": round(honest, 2),
+                "scopes": scopes,
                 "note": (
-                    "Peak is the high of the corrected trade history. "
-                    "Bogus meme fills are not part of that high, so the risk guard does not treat them as a drawdown."
+                    "Peak is the max of the corrected account history: realized closes, "
+                    "account equity snapshots with fake meme profit removed only after those fills, "
+                    "and the recorded 5 Dec account levels ($10,759 and the $10,704 day open). "
+                    "Bot bankroll rows are not the account. No bar-by-bar account series was stored, "
+                    "so a later mark high that lived only in the old guard peak cannot be rebuilt "
+                    "once that peak was replaced. A fake meme high is not used. "
+                    "This step does not lower a real peak."
                 ),
             },
         )

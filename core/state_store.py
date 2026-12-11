@@ -378,6 +378,23 @@ class StateStore:
         history.reverse()
         return history
 
+    def equity_rows(self) -> list[dict[str, Any]]:
+        """Every stored equity point. The 500-row read is only for one bot's chart."""
+        if not self.enabled:
+            return list(self._memory.get("equity", []))
+        with self._lock:
+            rows = self._fetchall(
+                "SELECT scope, equity, recorded_at FROM equity_history ORDER BY recorded_at ASC, id ASC",
+                (),
+            )
+        found = []
+        for row in rows:
+            if isinstance(row, sqlite3.Row):
+                found.append({"scope": row["scope"], "equity": row["equity"], "recorded_at": row["recorded_at"]})
+            else:
+                found.append({"scope": row[0], "equity": float(row[1]), "recorded_at": row[2]})
+        return found
+
     def append_trade_events(self, events: list[dict[str, Any]]) -> None:
         """Insert fill rows. The same event key is kept once, so a restart does not duplicate it."""
         if not events:

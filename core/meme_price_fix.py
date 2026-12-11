@@ -56,8 +56,33 @@ def exit_economics(entry: float, amount: float, market: float, cost_rate: float)
 
 def equity_peak_from_history(events: list[dict], initial_equity: float) -> float:
     """The high of realized equity. Opens do not move it. The order is the log's."""
+    peak = float(initial_equity)
+    for _, equity in realized_equity_points(events, initial_equity):
+        if equity > peak:
+            peak = equity
+    return peak
+
+
+# Bot rows are that bot's own bankroll. They are not the whole account.
+SLICE_SCOPES = {
+    "ensemble_trend",
+    "swing",
+    "hyperliquid",
+    "meme_sniper",
+    "trend_bot",
+    "mean_reversion_bot",
+    "breakout_bot",
+}
+
+
+def _moment(value: Any) -> datetime | None:
+    return _parse_time(value)
+
+
+def realized_equity_points(events: list[dict], initial_equity: float) -> list[tuple[datetime | None, float]]:
+    """Account equity after each corrected close. The trade log is already corrected."""
     equity = float(initial_equity)
-    peak = equity
+    points: list[tuple[datetime | None, float]] = [(None, equity)]
     ordered = sorted(
         events,
         key=lambda row: (str(row.get("recorded_at") or ""), str(row.get("event_key") or "")),
@@ -69,9 +94,116 @@ def equity_peak_from_history(events: list[dict], initial_equity: float) -> float
         if pnl is None:
             continue
         equity += float(pnl)
-        if equity > peak:
-            peak = equity
-    return peak
+        points.append((_moment(event.get("recorded_at")), equity))
+    return points
+
+
+def _correction_rows(corrections: list[dict]) -> list[tuple[datetime, float]]:
+    """Fake profit removed from each fill, in time order. Positive means the fill was too high."""
+    rows: list[tuple[datetime, float]] = []
+    for row in corrections or []:
+        if not isinstance(row, dict) or not row.get("corrected"):
+            continue
+        when = _moment(row.get("recorded_at"))
+        if when is None:
+            continue
+        try:
+            old = float(row.get("original_pnl") or 0)
+            new = float((row.get("corrected") or {}).get("realized_pnl") or 0)
+        except (TypeError, ValueError):
+            continue
+        rows.append((when, old - new))
+    rows.sort(key=lambda item: item[0])
+    return rows
+
+
+def fake_pnl_through(corrections: list[dict], when: datetime | None) -> float:
+    """Fake profit already inside a mark at `when`. Fills after that moment stay out."""
+    if when is None:
+        return 0.0
+    total = 0.0
+    for stamp, fake in _correction_rows(corrections):
+        if stamp <= when:
+            total += fake
+    return total
+
+
+def fake_pnl_total(corrections: list[dict]) -> float:
+    return sum(fake for _, fake in _correction_rows(corrections))
+
+
+def corrected_account_points(
+    events: list[dict],
+    initial_equity: float,
+    snapshots: list[dict] | None,
+    known_levels: list[tuple[str, float]] | None,
+    corrections: list[dict] | None,
+    current_equity: float | None = None,
+) -> list[float]:
+    """Every account equity we can prove, with fake meme profit taken out of later points.
+
+    A snapshot from before the bad fills is kept as it was. A later snapshot loses
+    only the fake profit that had already been booked by that time. A bot's own
+    bankroll is not the account, so those rows are not peaks.
+    """
+    fixes = list(corrections or [])
+    values = [equity for _, equity in realized_equity_points(events, initial_equity)]
+    for stamp, level in known_levels or []:
+        when = _moment(stamp)
+        try:
+            number = float(level)
+        except (TypeError, ValueError):
+            continue
+        if number <= 0:
+            continue
+        values.append(number - fake_pnl_through(fixes, when))
+    for row in snapshots or []:
+        if not isinstance(row, dict):
+            continue
+        scope = str(row.get("scope") or "")
+        if scope in SLICE_SCOPES:
+            continue
+        try:
+            number = float(row.get("equity") or 0)
+        except (TypeError, ValueError):
+            continue
+        if number <= 0:
+            continue
+        values.append(number - fake_pnl_through(fixes, _moment(row.get("recorded_at"))))
+    if current_equity is not None and float(current_equity) > 0:
+        values.append(float(current_equity))
+    return values
+
+
+def peak_is_fake_profit(stored: float, honest: float, fake_total: float) -> bool:
+    """True when a stored high is the bogus meme profit sitting on the real book."""
+    try:
+        stored_peak = float(stored)
+        honest_peak = float(honest)
+        fake = float(fake_total)
+    except (TypeError, ValueError):
+        return False
+    if stored_peak <= honest_peak + 0.01 or fake <= 1:
+        return False
+    return (stored_peak - honest_peak) > fake * 0.5
+
+
+def choose_drawdown_peak(honest: float, stored_peaks: list[float], fake_total: float) -> float:
+    """The high-water mark. A real earlier high is kept. A fake meme high is not.
+
+    A correction must not set the peak below the max of the corrected history,
+    and it must not throw away a stored peak that the fake profit does not explain.
+    """
+    base = float(honest)
+    chosen = base
+    for stored in stored_peaks:
+        try:
+            number = float(stored)
+        except (TypeError, ValueError):
+            continue
+        if number > chosen and not peak_is_fake_profit(number, base, fake_total):
+            chosen = number
+    return chosen
 
 
 def candle_close_at(rows: Any, moment_ts: int, bar_seconds: int = 300) -> float | None:
