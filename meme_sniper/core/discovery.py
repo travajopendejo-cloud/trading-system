@@ -7,6 +7,7 @@ import time
 
 from meme_sniper.core.constants import (
     DEXSCREENER_BOOSTS_URL,
+    DEXSCREENER_PAIR_URL,
     DEXSCREENER_PROFILES_URL,
     DEXSCREENER_TOKEN_URL,
     PUMP_LATEST_URL,
@@ -34,7 +35,7 @@ class TokenDiscovery:
         self.max_per_poll = max(1, int(max_per_poll))
         self.min_liquidity_usd = 0.0
         self.seen: set[str] = set()
-        self._price_cache: dict[str, tuple[float, float]] = {}
+        self._price_cache: dict[tuple[str, str], tuple[float, float]] = {}
 
     async def poll(self) -> list[TokenInfo]:
         """Return up to max_per_poll new tokens that are young enough to consider.
@@ -67,18 +68,34 @@ class TokenDiscovery:
         payload = await self.http.get_json(DEXSCREENER_TOKEN_URL.format(mint=mint))
         return token_info_from_dexscreener(payload, mint, max_age_seconds=max_age_seconds)
 
-    async def price_usd(self, mint: str) -> float | None:
+    async def price_usd(self, mint: str, pair_address: str = "") -> float | None:
+        """Dollar price of this mint, from the pair stored at entry when we have one.
+
+        The ticker is never the lookup key. Two different Solana coins can both
+        be called STONK, and a search by ticker returns the wrong one.
+        """
         now = time.monotonic()
-        cached = self._price_cache.get(mint)
+        pair = str(pair_address or "")
+        cache_key = (mint or "", pair)
+        cached = self._price_cache.get(cache_key)
         if cached and now - cached[0] < 20:
             return cached[1]
         try:
-            token = await self.lookup(mint, max_age_seconds=None)
+            if pair:
+                payload = await self.http.get_json(DEXSCREENER_PAIR_URL.format(pair=pair))
+                token = token_info_from_dexscreener(
+                    payload, mint, max_age_seconds=None, pair_address=pair
+                )
+            else:
+                payload = await self.http.get_json(DEXSCREENER_TOKEN_URL.format(mint=mint))
+                token = token_info_from_dexscreener(payload, mint, max_age_seconds=None)
         except Exception:
             return cached[1] if cached else None
         if token is None or token.price <= 0:
             return None
-        self._price_cache[mint] = (now, token.price)
+        if pair and token.pair_address and token.pair_address != pair:
+            return None
+        self._price_cache[cache_key] = (now, token.price)
         if len(self._price_cache) > 200:
             from core.bounds import trim_oldest
 

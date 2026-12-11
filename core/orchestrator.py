@@ -686,7 +686,9 @@ class Orchestrator:
         self._restore_baseline()
         self._restore_marks()
         self._migrate_realized_pnl()
+        self._migrate_meme_prices()
         self._rebase_saved_daily_open()
+        self._rebase_meme_daily_open()
 
     def _account_already_running(self) -> bool:
         if self.store is None:
@@ -723,6 +725,49 @@ class Orchestrator:
             return
         self._baseline_saved = payload
         self.store.save_blob("daily_baseline", payload)
+
+    def _rebase_meme_daily_open(self) -> None:
+        """Take bogus meme profits out of today's open, once.
+
+        Those fills were booked on an earlier day, so removing them is not
+        today's loss. Leaving them in the open would show a huge down day and
+        could trip the daily loss halt.
+        """
+        if self.store is None:
+            return
+        saved = self.store.load_blob("daily_baseline")
+        if not isinstance(saved, dict) or saved.get("open_equity") is None or not saved.get("day"):
+            return
+        migration = self.store.load_blob("meme_price_migration")
+        if not isinstance(migration, dict) or migration.get("daily_open_adjusted"):
+            return
+        day = str(saved["day"])
+        delta = 0.0
+        found = False
+        for row in (migration.get("events") or {}).values():
+            if not isinstance(row, dict) or not row.get("corrected"):
+                continue
+            found = True
+            if str(row.get("recorded_at") or "")[:10] >= day:
+                continue
+            try:
+                delta += float(row["corrected"]["realized_pnl"]) - float(row.get("original_pnl") or 0)
+            except (TypeError, ValueError):
+                continue
+        if not found:
+            return
+        payload = {
+            "day": day,
+            "open_equity": round(float(saved["open_equity"]) + delta, 2),
+            "trade_log_basis": True,
+        }
+        self._pnl_day = day
+        self._pnl_open = float(payload["open_equity"])
+        self._baseline_saved = payload
+        self.store.save_blob("daily_baseline", payload)
+        migration["daily_open_adjusted"] = True
+        migration["daily_open_delta"] = round(delta, 2)
+        self.store.save_blob("meme_price_migration", migration)
 
     def _restore_marks(self) -> None:
         from datetime import datetime, timezone
@@ -777,6 +822,8 @@ class Orchestrator:
             self.risk.equity = equity
             self.risk.peak_equity = max(float(self.risk.peak_equity), float(self.initial_equity), equity)
             self.risk.daily_pnl = self._daily_pnl(equity)
+        if marked_equity is not None:
+            self._rebase_meme_peak(equity)
         self._save_risk_state()
 
     def _save_risk_state(self) -> None:
@@ -978,7 +1025,7 @@ class Orchestrator:
         if self.store is None or equity <= 0:
             return
         saved = self.store.load_blob("equity_peak_basis")
-        if isinstance(saved, dict) and saved.get("version") == 1:
+        if isinstance(saved, dict) and int(saved.get("version") or 0) >= 1:
             return
         previous = float(self.guard.peak or 0)
         chosen = max(previous, float(equity))
@@ -1007,6 +1054,86 @@ class Orchestrator:
                 "note": note,
             },
         )
+
+    def _meme_exit_cost(self) -> float:
+        """Scanner fee plus slippage. Corrected meme sells pay this once."""
+        try:
+            from meme_sniper.core.settings import load_sniper_config
+
+            scanner = load_sniper_config().get("scanner") or {}
+            return float(scanner.get("cost_rate", 0.02))
+        except Exception:
+            return 0.02
+
+    def _migrate_meme_prices(self) -> None:
+        """Reprice meme exits that jumped more than 20x, then reload the sniper book."""
+        if self.store is None:
+            return
+        from core.meme_price_fix import migrate_meme_prices
+
+        try:
+            migrate_meme_prices(self.store, cost_rate=self._meme_exit_cost())
+        except Exception as exc:
+            logger.warning("meme_price_migration_failed", error=str(exc))
+            return
+        service = getattr(self, "meme_sniper", None)
+        if service is None:
+            return
+        saved = self.store.load_blob("meme_sniper")
+        if not isinstance(saved, dict) or not isinstance(saved.get("risk"), dict):
+            return
+        try:
+            service.sniper.risk.restore(saved["risk"])
+            service._remember_sniper_book()
+        except Exception as exc:
+            logger.warning("meme_price_reload_failed", error=str(exc))
+
+    def _rebase_meme_peak(self, equity: float) -> None:
+        """Put the high-water mark back on the corrected trade history.
+
+        Bogus meme fills lifted the stored peak. Leaving it there would show a
+        huge drawdown after the correction and the guard would go to cash.
+        """
+        if self.store is None or equity <= 0:
+            return
+        saved = self.store.load_blob("equity_peak_basis")
+        if isinstance(saved, dict) and int(saved.get("version") or 0) >= 2:
+            return
+        migration = self.store.load_blob("meme_price_migration")
+        corrected = []
+        if isinstance(migration, dict):
+            corrected = [
+                row
+                for row in (migration.get("events") or {}).values()
+                if isinstance(row, dict) and row.get("corrected")
+            ]
+        if not corrected:
+            return
+        from core.meme_price_fix import equity_peak_from_history
+
+        history = equity_peak_from_history(self.store.trade_events(), self.initial_equity)
+        chosen = max(float(history), float(equity))
+        previous = float(self.guard.peak or 0)
+        self.guard.peak = chosen
+        self.guard.equity = float(equity)
+        if self.risk is not None:
+            self.risk.peak_equity = chosen
+            self.risk.equity = float(equity)
+        self.store.save_blob(
+            "equity_peak_basis",
+            {
+                "version": 2,
+                "peak": round(chosen, 2),
+                "equity": round(float(equity), 2),
+                "previous_peak": round(previous, 2),
+                "note": (
+                    "Peak is the high of the corrected trade history. "
+                    "Bogus meme fills are not part of that high, so the risk guard does not treat them as a drawdown."
+                ),
+            },
+        )
+        self._guard_saved = None
+        self._saved_peak = None
 
     def _sniper_open_pnl(self, combined: list[dict]) -> float:
         """Open sniper P&L. Closed sniper trades are already in the trade log."""
@@ -1180,8 +1307,9 @@ class Orchestrator:
         saved_sniper = self.store.load_blob("meme_sniper")
         service.restore_state(saved_sniper if isinstance(saved_sniper, dict) else None)
         service.use_allocated_capital()
-        service._persist()
         self.meme_sniper = service
+        self._migrate_meme_prices()
+        service._persist()
         logger.info(
             "meme_sniper_allocation",
             usd=round(allocated, 2),

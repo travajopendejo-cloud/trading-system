@@ -14,7 +14,7 @@ from typing import Any
 from meme_sniper.core.discovery import TokenDiscovery
 from meme_sniper.core.filters import TokenInfo
 from meme_sniper.core.http_client import HttpJson
-from meme_sniper.core.parsers import ObservedBuy
+from meme_sniper.core.parsers import ObservedBuy, looks_like_mint
 from meme_sniper.core.safety import SafetyChecker
 from meme_sniper.core.settings import describe_rpc, helius_api_key, solana_rpc_url
 from meme_sniper.core.copy_live import CopyTestRunner
@@ -393,12 +393,23 @@ class MemeSniperService:
     async def _refresh_exits(self) -> None:
         now = datetime.now(timezone.utc)
         for key, pos in list(self.sniper.risk.positions.items()):
+            mint = pos.token_address if looks_like_mint(pos.token_address) else ""
+            if not mint and looks_like_mint(pos.key):
+                mint = pos.key
+            pair = getattr(pos, "pair_address", "") or ""
+            if not mint and not pair:
+                logger.info("No mint or pair for %s, so it was not priced", pos.symbol)
+                continue
             price = None
-            if pos.token_address:
+            try:
+                price = await self.discovery.price_usd(mint, pair)
+            except TypeError:
                 try:
-                    price = await self.discovery.price_usd(pos.token_address)
+                    price = await self.discovery.price_usd(mint)
                 except Exception as exc:
                     logger.info("Price refresh failed for %s: %s", pos.symbol, exc)
+            except Exception as exc:
+                logger.info("Price refresh failed for %s: %s", pos.symbol, exc)
             if price is None or price <= 0:
                 continue
             self.sniper.check_position(key, price, now=now)

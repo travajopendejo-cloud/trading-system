@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
+from core.meme_price_fix import MAX_MARK_JUMP, jump_is_impossible
 from meme_sniper.core.executor import Executor
 from meme_sniper.core.filters import TokenFilter, TokenInfo
 from meme_sniper.core.risk import ClosedTrade, Position, SniperRiskManager
@@ -114,6 +115,8 @@ class MemeSniper:
     ) -> str | None:
         pos = self.risk.positions.get(key)
         if not pos:
+            return None
+        if not self._accept_mark(pos, current_price):
             return None
         moment = now or datetime.now(timezone.utc)
         if str(pos.source).startswith("scanner"):
@@ -283,6 +286,7 @@ class MemeSniper:
             amount=order["amount"],
             entry_price=order["price"],
             token_address=token.address,
+            pair_address=token.pair_address,
             source=source,
         )
         if pos is None:
@@ -298,10 +302,30 @@ class MemeSniper:
         order = self.executor.sell(pos.symbol, pos.amount, price)
         if order["status"] != "filled":
             return None
-        trade = self.risk.reduce_position(key, pos.amount, price, reason, now=now)
+        trade = self.risk.reduce_position(key, pos.amount, order["price"], reason, now=now)
         if trade is not None:
             logger.info("%s on %s | PnL: $%.2f", reason.upper(), pos.symbol, trade.pnl)
         return trade
+
+    @staticmethod
+    def _accept_mark(pos: Position, price: float) -> bool:
+        """Ignore a mark that jumped more than 20x since the previous one.
+
+        A real meme can double. It does not go from five cents to twenty-four
+        dollars between two polls. That quote is not a fill.
+        """
+        previous = pos.last_mark if pos.last_mark and pos.last_mark > 0 else pos.entry_price
+        if jump_is_impossible(previous, price, MAX_MARK_JUMP):
+            logger.warning(
+                "Rejected %s price %.8f. It moved more than %.0fx from the last mark %.8f, so this tick is ignored.",
+                pos.symbol,
+                float(price or 0),
+                MAX_MARK_JUMP,
+                float(previous or 0),
+            )
+            return False
+        pos.last_mark = float(price)
+        return True
 
     @staticmethod
     def _key(token: TokenInfo) -> str:

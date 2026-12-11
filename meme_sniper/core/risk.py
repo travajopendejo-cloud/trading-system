@@ -17,9 +17,11 @@ class Position:
     take_profit_2: float | None = None
     stop_loss: float | None = None
     token_address: str = ""
+    pair_address: str = ""
     source: str = ""
     original_amount: float = 0.0
     peak_price: float = 0.0
+    last_mark: float = 0.0
     take_profit_3: float | None = None
     tp1_done: bool = False
     tp2_done: bool = False
@@ -38,6 +40,7 @@ class ClosedTrade:
     closed_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     source: str = ""
     token_address: str = ""
+    pair_address: str = ""
 
     def as_dashboard(self) -> dict:
         return {
@@ -103,9 +106,11 @@ class SniperRiskManager:
                     "take_profit_3": pos.take_profit_3,
                     "stop_loss": pos.stop_loss,
                     "token_address": pos.token_address,
+                    "pair_address": pos.pair_address,
                     "source": pos.source,
                     "original_amount": pos.original_amount,
                     "peak_price": pos.peak_price,
+                    "last_mark": pos.last_mark,
                     "tp1_done": pos.tp1_done,
                     "tp2_done": pos.tp2_done,
                     "tp3_done": pos.tp3_done,
@@ -124,6 +129,7 @@ class SniperRiskManager:
                     "closed_at": stamp(trade.closed_at),
                     "source": trade.source,
                     "token_address": trade.token_address,
+                    "pair_address": trade.pair_address,
                 }
                 for trade in self.closed_trades
             ],
@@ -152,9 +158,11 @@ class SniperRiskManager:
                 take_profit_3=raw.get("take_profit_3"),
                 stop_loss=raw.get("stop_loss"),
                 token_address=raw.get("token_address") or "",
+                pair_address=raw.get("pair_address") or "",
                 source=raw.get("source") or "",
                 original_amount=float(raw.get("original_amount") or raw["amount"]),
                 peak_price=float(raw.get("peak_price") or 0),
+                last_mark=float(raw.get("last_mark") or 0),
                 tp1_done=bool(raw.get("tp1_done")),
                 tp2_done=bool(raw.get("tp2_done")),
                 tp3_done=bool(raw.get("tp3_done")),
@@ -172,6 +180,7 @@ class SniperRiskManager:
                 closed_at=datetime.fromisoformat(raw["closed_at"]),
                 source=raw.get("source") or "",
                 token_address=raw.get("token_address") or "",
+                pair_address=raw.get("pair_address") or "",
             )
             for raw in data.get("closed_trades") or []
         ]
@@ -212,6 +221,7 @@ class SniperRiskManager:
         amount: float,
         entry_price: float,
         token_address: str = "",
+        pair_address: str = "",
         source: str = "",
     ) -> Position | None:
         if key in self.positions or amount <= 0 or entry_price <= 0:
@@ -230,8 +240,10 @@ class SniperRiskManager:
             take_profit_3=entry_price * (1 + self.take_profit_3) if self.take_profit_3 > 0 else None,
             stop_loss=entry_price * (1 - self.stop_loss),
             token_address=token_address,
+            pair_address=pair_address,
             source=source,
             original_amount=amount,
+            last_mark=entry_price,
         )
         self.positions[key] = pos
         return pos
@@ -263,6 +275,7 @@ class SniperRiskManager:
             closed_at=now or datetime.now(timezone.utc),
             source=pos.source,
             token_address=pos.token_address,
+            pair_address=pos.pair_address,
         )
         self.closed_trades.append(trade)
         if len(self.closed_trades) > 200:
