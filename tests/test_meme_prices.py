@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import pytest
 
 from core.config import load_global_config
+from core.orchestrator import OWNER_APPROVED_PEAK
 from core.meme_price_fix import (
     candle_close_at,
     choose_drawdown_peak,
@@ -419,9 +420,9 @@ def test_a_fake_meme_peak_does_not_send_the_guard_to_cash(tmp_path):
     status = orchestrator.get_status()
     equity = status["equity"]
     peak = orchestrator.guard.peak
-    # The Dec 1 account snapshot is the high. The later snapshot loses the fake profit.
+    # The Dec 1 snapshot is $10,956. The owner-approved 7 Dec peak then raises it to $10,957.
     # The sniper's own cash and the trend bot's slice are not the account.
-    assert peak == pytest.approx(10956, abs=0.02)
+    assert peak == pytest.approx(10957.00, abs=0.02)
     assert (peak - equity) / peak == pytest.approx(-orchestrator.guard.portfolio_drawdown() / 100, abs=1e-9)
     assert status["drawdown_pct"] == pytest.approx((peak - equity) / peak * 100, abs=0.01)
     assert orchestrator.guard.state == "normal"
@@ -438,6 +439,49 @@ def test_a_fake_meme_peak_does_not_send_the_guard_to_cash(tmp_path):
     assert status["daily_pnl"] > -50
     assert status["halted"] is False
     store.close()
+
+
+def test_owner_peak_override_applies_once_and_never_lowers():
+    """The 7 Dec 2026 dashboard peak is $10,957. It raises the mark once and never cuts it."""
+    store = StateStore.local()
+    orchestrator = Orchestrator(load_global_config("config/global.yaml"))
+    orchestrator.store = store
+    orchestrator.risk = RiskManager(10_000)
+    orchestrator.guard.peak = 10759
+    orchestrator.guard.equity = 10551
+    orchestrator.risk.peak_equity = 10759
+    store.save_blob("equity_peak_basis", {"version": 3, "peak": 10759})
+
+    orchestrator._rebase_meme_peak(10551)
+    assert orchestrator.guard.peak == OWNER_APPROVED_PEAK
+    assert orchestrator.risk.peak_equity == OWNER_APPROVED_PEAK
+    saved = store.load_blob("equity_peak_basis")
+    assert saved["owner_peak_applied"] is True
+    assert saved["owner_peak"] == 10957.00
+    assert "7 Dec 2026" in saved["owner_peak_source"]
+    assert "10,551" in saved["owner_peak_source"]
+    orchestrator.guard.equity = 10551
+    assert (orchestrator.guard.peak - 10551) / orchestrator.guard.peak == pytest.approx(
+        -orchestrator.guard.portfolio_drawdown() / 100
+    )
+
+    # Applied once: a later call does not pull a newer high back down to $10,957.
+    orchestrator.guard.peak = 12000
+    orchestrator.risk.peak_equity = 12000
+    orchestrator._rebase_meme_peak(10551)
+    assert orchestrator.guard.peak == 12000
+    assert orchestrator.risk.peak_equity == 12000
+
+    fresh = Orchestrator(load_global_config("config/global.yaml"))
+    fresh.store = StateStore.local()
+    fresh.risk = RiskManager(10_000)
+    fresh.guard.peak = 12000
+    fresh.risk.peak_equity = 12000
+    fresh.store.save_blob("equity_peak_basis", {"version": 3, "peak": 12000})
+    fresh._rebase_meme_peak(10551)
+    assert fresh.guard.peak == 12000
+    assert fresh.risk.peak_equity == 12000
+    assert fresh.store.load_blob("equity_peak_basis")["owner_peak_applied"] is True
 
 
 def test_the_peak_is_the_max_of_the_corrected_history_and_drawdown_uses_it():

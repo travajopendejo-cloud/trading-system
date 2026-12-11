@@ -81,6 +81,11 @@ RECORDED_ACCOUNT_LEVELS = (
     ("2026-12-05T00:00:00Z", 10759.0),
     ("2026-12-05T00:00:00Z", 10704.0),
 )
+# Owner-approved manual high-water mark.
+# On 7 Dec 2026 the live dashboard showed equity about $10,551 at 3.7% drawdown,
+# so the peak was $10,957. That mark was not left in stored history after the
+# peak repair. This value may only raise the peak, never lower it.
+OWNER_APPROVED_PEAK = 10957.00
 
 
 def bot_class(name: str):
@@ -1106,6 +1111,7 @@ class Orchestrator:
             return
         saved = self.store.load_blob("equity_peak_basis")
         if isinstance(saved, dict) and int(saved.get("version") or 0) >= 3:
+            self._apply_owner_peak()
             return
         migration = self.store.load_blob("meme_price_migration")
         corrected = []
@@ -1167,6 +1173,38 @@ class Orchestrator:
                 ),
             },
         )
+        self._guard_saved = None
+        self._saved_peak = None
+        self._apply_owner_peak()
+
+    def _apply_owner_peak(self) -> None:
+        """Raise the peak to the owner-approved 7 Dec 2026 high, once.
+
+        On 7 Dec 2026 the live dashboard showed equity about $10,551 at 3.7%
+        drawdown, so the high-water mark was $10,957. The owner approved that
+        figure. It only raises the peak. The correction rule from the history
+        repair still refuses to lower a real high.
+        """
+        if self.store is None:
+            return
+        saved = self.store.load_blob("equity_peak_basis")
+        if not isinstance(saved, dict) or int(saved.get("version") or 0) < 3:
+            return
+        if saved.get("owner_peak_applied"):
+            return
+        if float(self.guard.peak or 0) < OWNER_APPROVED_PEAK:
+            self.guard.peak = OWNER_APPROVED_PEAK
+        if self.risk is not None and float(self.risk.peak_equity or 0) < OWNER_APPROVED_PEAK:
+            self.risk.peak_equity = OWNER_APPROVED_PEAK
+        updated = dict(saved)
+        updated["owner_peak_applied"] = True
+        updated["owner_peak"] = OWNER_APPROVED_PEAK
+        updated["peak"] = round(max(float(updated.get("peak") or 0), float(self.guard.peak or 0)), 2)
+        updated["owner_peak_source"] = (
+            "Owner-approved manual value. On 7 Dec 2026 the live dashboard showed "
+            "equity about $10,551 at 3.7% drawdown, so the high-water mark was $10,957."
+        )
+        self.store.save_blob("equity_peak_basis", updated)
         self._guard_saved = None
         self._saved_peak = None
 
