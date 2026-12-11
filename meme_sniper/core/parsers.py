@@ -70,30 +70,91 @@ def parse_pump_coins(payload: Any) -> list[str]:
     return found
 
 
-def token_info_from_dexscreener(
-    payload: Any,
-    mint: str,
-    max_age_seconds: float | None = None,
-    now: datetime | None = None,
-) -> TokenInfo | None:
-    pairs = payload.get("pairs") if isinstance(payload, dict) else None
-    if not isinstance(pairs, list):
-        return None
-    usable = []
-    for pair in pairs:
+def choose_price_pair(pairs: Any, mint: str, pair_address: str = "") -> dict[str, Any] | None:
+    """The pool we actually trade, never another coin that shares the ticker.
+
+    A pinned pair address wins, and the mint has to be that pool's base token.
+    Without one, only SOL, USDC, or USDT quotes are eligible. Sorting those by
+    liquidity used to pick a different STONK or a pool where this mint was the
+    quote, and priceUsd was then the other coin's dollar price.
+    """
+    pinned = str(pair_address or "")
+    usable: list[dict[str, Any]] = []
+    for pair in pairs or []:
         if not isinstance(pair, dict):
             continue
         if pair.get("chainId") not in (None, "solana"):
             continue
         base = (pair.get("baseToken") or {}).get("address")
         quote = (pair.get("quoteToken") or {}).get("address")
-        if mint not in (base, quote):
-            continue
+        address = str(pair.get("pairAddress") or "")
+        if pinned:
+            if address != pinned:
+                continue
+            if mint and base != mint:
+                continue
+        else:
+            if base != mint:
+                continue
+            if quote not in QUOTE_MINTS:
+                continue
         usable.append(pair)
     if not usable:
         return None
     usable.sort(key=lambda pair: float((pair.get("liquidity") or {}).get("usd") or 0), reverse=True)
-    best = usable[0]
+    return usable[0]
+
+
+def sane_quote_pools(pairs: Any, mint: str, reference: float = 0.0, limit: float = 20.0) -> list[str]:
+    """Liquid SOL/USDC/USDT pools for this mint whose price is near a known mark."""
+    ranked: list[tuple[float, str]] = []
+    for pair in pairs or []:
+        if not isinstance(pair, dict):
+            continue
+        if pair.get("chainId") not in (None, "solana"):
+            continue
+        if (pair.get("baseToken") or {}).get("address") != mint:
+            continue
+        if (pair.get("quoteToken") or {}).get("address") not in QUOTE_MINTS:
+            continue
+        address = str(pair.get("pairAddress") or "")
+        if not address:
+            continue
+        try:
+            price = float(pair.get("priceUsd") or 0)
+            liquidity = float((pair.get("liquidity") or {}).get("usd") or 0)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        if reference > 0:
+            ratio = price / reference
+            if ratio > limit or ratio < (1.0 / limit):
+                continue
+        ranked.append((liquidity, address))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    found: list[str] = []
+    for _, address in ranked:
+        if address not in found:
+            found.append(address)
+    return found
+
+
+def token_info_from_dexscreener(
+    payload: Any,
+    mint: str,
+    max_age_seconds: float | None = None,
+    now: datetime | None = None,
+    pair_address: str = "",
+) -> TokenInfo | None:
+    pairs = payload.get("pairs") if isinstance(payload, dict) else None
+    if isinstance(payload, dict) and not isinstance(pairs, list) and isinstance(payload.get("pair"), dict):
+        pairs = [payload["pair"]]
+    if not isinstance(pairs, list):
+        return None
+    best = choose_price_pair(pairs, mint, pair_address=pair_address)
+    if best is None:
+        return None
     moment = now or datetime.now(timezone.utc)
     age_seconds = 0.0
     created = best.get("pairCreatedAt")

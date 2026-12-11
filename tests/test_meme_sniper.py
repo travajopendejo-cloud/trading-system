@@ -112,7 +112,9 @@ class FakeDiscovery:
             return self.lookup_token
         return None
 
-    async def price_usd(self, mint):
+    async def price_usd(self, mint, pair_address=""):
+        if pair_address and pair_address in self.prices:
+            return self.prices[pair_address]
         if mint in self.prices:
             return self.prices[mint]
         if self.lookup_token is not None and self.lookup_token.address == mint:
