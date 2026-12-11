@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
+import logging
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -12,8 +15,9 @@ from urllib.parse import urlparse
 from core.performance import PERFORMANCE_HTML
 
 STATIC_BG = Path(__file__).resolve().parent.parent / "static" / "dagobert-bg.webp"
+STATUS_LOG_LIMIT = 20
+STATIC_CACHE = "public, max-age=86400"
 
-import logging
 logger = logging.getLogger(__name__)
 
 DASHBOARD_HTML = r"""<!DOCTYPE html>
@@ -209,7 +213,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="card positions" style="grid-column: 1 / -1;">
-      <h2>Trade log</h2>
+      <h2>Trade log <button type="button" class="btn" id="full-log" onclick="loadFullLog()">Show full history</button></h2>
       <table>
         <thead>
           <tr>
@@ -247,7 +251,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <p class="refresh">Refreshes every 45s, and pauses while this tab is hidden · <span id="last-update"></span></p>
+  <p class="refresh">Refreshes every 3 minutes, and only while this tab is visible · <span id="last-update"></span></p>
 
   <script>
     function heatCell(value) {
@@ -546,23 +550,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <td>${p.mark_price == null ? '—' : fmtPx(p.mark_price)}${p.profit_lock ? '<div style="color:var(--muted);font-size:0.75rem;margin-top:4px">' + p.profit_lock + '</div>' : ''}</td>
           </tr>`).join('');
 
-      const logBody = document.getElementById('trade-log-body');
-      const tradeLog = data.trade_log || [];
-      logBody.innerHTML = tradeLog.length === 0
-        ? '<tr><td colspan="4" style="color:var(--muted)">No fills yet</td></tr>'
-        : tradeLog.map(event => {
-            const pnl = event.realized_pnl;
-            const pnlText = pnl == null ? '—' : (pnl >= 0 ? '+' : '') + Number(pnl).toFixed(2);
-            const pnlColor = pnl == null ? 'var(--muted)' : (pnl >= 0 ? 'var(--green)' : 'var(--red)');
-            const when = event.recorded_at ? String(event.recorded_at).replace('T', ' ').replace('Z', ' UTC') : '—';
-            return `
-              <tr>
-                <td>${when}</td>
-                <td>${event.bot || ''}</td>
-                <td>${event.summary || ''}</td>
-                <td style="color:${pnlColor}">${pnlText}</td>
-              </tr>`;
-          }).join('');
+      if (!showFullLog) paintLog(data.trade_log || []);
 
       // Closed trades
       const tradesBody = document.getElementById('trades-body');
@@ -633,6 +621,39 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       });
     }
 
+    let showFullLog = false;
+    function paintLog(events) {
+      const logBody = document.getElementById('trade-log-body');
+      const tradeLog = events || [];
+      logBody.innerHTML = tradeLog.length === 0
+        ? '<tr><td colspan="4" style="color:var(--muted)">No fills yet</td></tr>'
+        : tradeLog.map(event => {
+            const pnl = event.realized_pnl;
+            const pnlText = pnl == null ? '—' : (pnl >= 0 ? '+' : '') + Number(pnl).toFixed(2);
+            const pnlColor = pnl == null ? 'var(--muted)' : (pnl >= 0 ? 'var(--green)' : 'var(--red)');
+            const when = event.recorded_at ? String(event.recorded_at).replace('T', ' ').replace('Z', ' UTC') : '—';
+            return `
+              <tr>
+                <td>${when}</td>
+                <td>${event.bot || ''}</td>
+                <td>${event.summary || ''}</td>
+                <td style="color:${pnlColor}">${pnlText}</td>
+              </tr>`;
+          }).join('');
+    }
+    async function loadFullLog() {
+      showFullLog = true;
+      const button = document.getElementById('full-log');
+      if (button) button.disabled = true;
+      try {
+        const data = await (await fetch('/api/trades')).json();
+        paintLog(data.trades || []);
+      } catch (e) {
+        console.error(e);
+        if (button) button.disabled = false;
+      }
+    }
+
     async function fetchStatus() {
       if (document.hidden) return;
       try {
@@ -643,12 +664,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         console.error('Status fetch error:', e);
       }
     }
-    function armStatus() {
-      if (!document.hidden) fetchStatus();
+    const POLL_MS = 180000;
+    let pollTimer = null;
+    function startPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = null;
+      if (document.hidden) return;
+      fetchStatus();
+      pollTimer = setInterval(fetchStatus, POLL_MS);
     }
-    armStatus();
-    setInterval(armStatus, 45000);
-    document.addEventListener('visibilitychange', armStatus);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = null;
+        return;
+      }
+      startPolling();
+    });
+    startPolling();
   </script>
 </body>
 </html>
@@ -668,13 +701,53 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
-    def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+    def _send(
+        self,
+        body: bytes,
+        content_type: str,
+        status: int = 200,
+        *,
+        cache: str | None = None,
+        etag: str | None = None,
+        compress: bool = True,
+    ) -> None:
+        if etag and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            if cache:
+                self.send_header("Cache-Control", cache)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        payload = body
+        encoding = None
+        compressible = content_type.startswith(("application/json", "text/html", "text/javascript", "application/javascript"))
+        if compress and compressible and "gzip" in (self.headers.get("Accept-Encoding") or "").lower() and len(body) >= 200:
+            payload = gzip.compress(body, compresslevel=6)
+            encoding = "gzip"
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+            self.send_header("Vary", "Accept-Encoding")
+        if cache:
+            self.send_header("Cache-Control", cache)
+        if etag:
+            self.send_header("ETag", etag)
+        self.send_header("Content-Length", str(len(payload)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        self.wfile.write(body)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(payload)
+
+    def do_HEAD(self) -> None:
+        """Uptime monitors often send HEAD. A 501 does not count as a healthy ping."""
+        self._head_only = True
+        try:
+            self.do_GET()
+        finally:
+            self._head_only = False
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -689,7 +762,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send(DASHBOARD_HTML.encode(), "text/html; charset=utf-8")
         elif path == "/api/status":
             try:
-                data = self.get_status()
+                # Read the callback from the class so a plain function is not bound to the handler.
+                getter = getattr(type(self), "get_status", None)
+                data = getter() if getter is not None else {}
+                log = data.get("trade_log") if isinstance(data, dict) else None
+                if isinstance(log, list) and len(log) > STATUS_LOG_LIMIT:
+                    data = dict(data)
+                    data["trade_log"] = log[:STATUS_LOG_LIMIT]
                 self._send(json.dumps(data).encode(), "application/json")
             except Exception as exc:
                 self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
@@ -731,21 +810,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
         elif path == "/static/dagobert-bg.webp":
             if STATIC_BG.is_file():
-                self._send(STATIC_BG.read_bytes(), "image/webp")
+                raw = STATIC_BG.read_bytes()
+                tag = '"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
+                self._send(raw, "image/webp", cache=STATIC_CACHE, etag=tag, compress=False)
             else:
                 self.send_error(404)
         elif path == "/health":
-            # Read the callback from the class so it is not treated as a method.
-            heartbeat = getattr(type(self), "touch_heartbeat", None)
-            try:
-                if heartbeat is not None:
-                    heartbeat()
-            except Exception:
-                logger.warning("health_heartbeat_failed")
-            from core.bounds import rss_mb
-
-            body = json.dumps({"ok": True, "paper": True, "rss_mb": rss_mb()}).encode()
-            self._send(body, "application/json")
+            # A monitor should not build the status page. One tiny JSON body, no trade log.
+            # GET records a heartbeat. HEAD only answers, so a ping stays cheap.
+            if not getattr(self, "_head_only", False):
+                heartbeat = getattr(type(self), "touch_heartbeat", None)
+                try:
+                    if heartbeat is not None:
+                        heartbeat()
+                except Exception:
+                    logger.warning("health_heartbeat_failed")
+            body = b'{"ok":true,"paper":true}'
+            self._send(body, "application/json", cache="no-store", compress=False)
         elif path == "/metrics":
             try:
                 body = self.get_metrics()

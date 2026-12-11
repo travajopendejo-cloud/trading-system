@@ -488,7 +488,7 @@ class Orchestrator:
             "calendar": self._calendar(),
             "storage_mode": self.store.mode if self.store.mode != "sqlite" else "database",
             "last_heartbeat": self.store.last_heartbeat(),
-            "trade_log": self.trade_log(limit=200),
+            "trade_log": self.trade_log(limit=20),
             "rss_mb": rss_mb(),
             "outbound": outbound_report(),
             "benchmark": self._benchmark_status(marked_equity),

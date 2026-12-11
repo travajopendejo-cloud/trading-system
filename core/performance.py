@@ -439,12 +439,25 @@ PERFORMANCE_HTML = r"""<!DOCTYPE html>
         document.getElementById('root').innerHTML = '<p class="hint">Could not load performance.</p>';
       }
     }
-    function arm() {
-      if (!document.hidden) load(false);
+    const POLL_MS = 180000;
+    let pollTimer = null;
+    function startPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = null;
+      if (document.hidden) return;
+      pollTimer = setInterval(() => { if (!document.hidden) load(false); }, POLL_MS);
     }
-    load(true);
-    setInterval(arm, 45000);
-    document.addEventListener('visibilitychange', arm);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = null;
+        return;
+      }
+      load(false);
+      startPolling();
+    });
+    if (!document.hidden) load(true);
+    startPolling();
   </script>
 </body>
 </html>
