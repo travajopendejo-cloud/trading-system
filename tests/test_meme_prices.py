@@ -11,8 +11,11 @@ import pytest
 from core.config import load_global_config
 from core.meme_price_fix import (
     candle_close_at,
+    choose_drawdown_peak,
+    corrected_account_points,
     equity_peak_from_history,
     exit_economics,
+    fake_pnl_through,
     migrate_meme_prices,
 )
 from core.orchestrator import Orchestrator
@@ -392,6 +395,12 @@ def test_a_fake_meme_peak_does_not_send_the_guard_to_cash(tmp_path):
 
     migrate_meme_prices(store, quote_at=quote, cost_rate=0.02)
     corrected = next(row for row in store.trade_events() if row["event_key"] == "meme|stonk|close")
+    fake = 2434.0 - float(corrected["realized_pnl"])
+    # A real mark from before the bad fill, and a later mark that still contains it.
+    store.record_equity("account", 10956, "2026-12-01T12:00:00Z")
+    store.record_equity("account", 10_500 + fake, "2026-12-04T12:00:00Z")
+    store.record_equity("meme_sniper", 20_000, "2026-12-04T12:00:00Z")
+    store.record_equity("ensemble_trend", 8600, "2026-12-01T12:00:00Z")
     # Today's open was taken while the fake profit was still in the book.
     inflated_open = 10_000 + 600.0 + 2434.0 - 100.0
     store.save_blob(
@@ -408,19 +417,71 @@ def test_a_fake_meme_peak_does_not_send_the_guard_to_cash(tmp_path):
     assert orchestrator.guard.exposure_scale() == 0.0
 
     status = orchestrator.get_status()
-    history = equity_peak_from_history(store.trade_events(), orchestrator.initial_equity)
-    assert history > status["equity"]
-    assert orchestrator.guard.peak == pytest.approx(history, abs=0.02)
-    assert orchestrator.guard.peak < 12_000
+    equity = status["equity"]
+    peak = orchestrator.guard.peak
+    # The Dec 1 account snapshot is the high. The later snapshot loses the fake profit.
+    # The sniper's own cash and the trend bot's slice are not the account.
+    assert peak == pytest.approx(10956, abs=0.02)
+    assert (peak - equity) / peak == pytest.approx(-orchestrator.guard.portfolio_drawdown() / 100, abs=1e-9)
+    assert status["drawdown_pct"] == pytest.approx((peak - equity) / peak * 100, abs=0.01)
     assert orchestrator.guard.state == "normal"
     assert orchestrator.guard.exposure_scale() == 1.0
     assert status["risk_guard"]["scale"] == 1.0
     assert status["risk_guard"]["state"] == "normal"
-    assert orchestrator.risk.peak_equity == pytest.approx(orchestrator.guard.peak, abs=0.02)
-    assert orchestrator.risk.current_drawdown_pct < 10
+    assert orchestrator.risk.peak_equity == pytest.approx(peak, abs=0.02)
+    again = orchestrator.get_status()
+    assert orchestrator.guard.peak == pytest.approx(peak, abs=0.02)
+    assert again["equity"] == pytest.approx(equity, abs=0.01)
     opened = store.load_blob("daily_baseline")["open_equity"]
     assert opened == pytest.approx(inflated_open + corrected["realized_pnl"] - 2434.0, abs=0.02)
     assert status["daily_pnl"] == pytest.approx(status["equity"] - opened, abs=0.05)
     assert status["daily_pnl"] > -50
     assert status["halted"] is False
     store.close()
+
+
+def test_the_peak_is_the_max_of_the_corrected_history_and_drawdown_uses_it():
+    """A high from before the bad fills stays. Later points lose only the fake profit."""
+    corrections = [
+        {
+            "recorded_at": "2026-12-08T03:02:44Z",
+            "original_pnl": 5991.86,
+            "corrected": {"realized_pnl": -0.19},
+        },
+        {
+            "recorded_at": "2026-12-08T19:43:52Z",
+            "original_pnl": 6326.24,
+            "corrected": {"realized_pnl": -0.25},
+        },
+    ]
+    early = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+    midday = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    late = datetime(2026, 12, 8, 20, tzinfo=timezone.utc)
+    assert fake_pnl_through(corrections, early) == 0
+    assert fake_pnl_through(corrections, midday) == pytest.approx(5991.86 - -0.19)
+    assert fake_pnl_through(corrections, late) == pytest.approx((5991.86 - -0.19) + (6326.24 - -0.25))
+
+    events = [
+        _event("trend|btc", "2026-12-07T00:00:00Z", "ensemble_trend", "BTCUSDT", "close", 1, 100, 437.28),
+    ]
+    realized = equity_peak_from_history(events, 10_000)
+    assert realized == pytest.approx(10437.28)
+    first_fake = 5991.86 - -0.19
+    both_fake = first_fake + (6326.24 - -0.25)
+    snapshots = [
+        {"scope": "account", "equity": 10956.0, "recorded_at": "2026-12-07T15:00:00Z"},
+        {"scope": "account", "equity": 10956.0 + first_fake, "recorded_at": "2026-12-08T12:00:00Z"},
+        {"scope": "account", "equity": 10506.66 + both_fake, "recorded_at": "2026-12-08T20:00:00Z"},
+        {"scope": "meme_sniper", "equity": 24576.0, "recorded_at": "2026-12-08T20:00:00Z"},
+        {"scope": "ensemble_trend", "equity": 8600.0, "recorded_at": "2026-12-07T15:00:00Z"},
+    ]
+    points = corrected_account_points(events, 10_000, snapshots, [], corrections, current_equity=10506.66)
+    peak = max(points)
+    assert peak == pytest.approx(10956.0)
+    equity = 10506.66
+    assert (peak - equity) / peak == pytest.approx((10956.0 - equity) / 10956.0)
+
+    # A stored real high above that snapshot is kept. The $34,903 meme high is not.
+    assert choose_drawdown_peak(peak, [10956.0, 11200.0], both_fake) == pytest.approx(11200.0)
+    assert choose_drawdown_peak(peak, [34903.0], both_fake) == pytest.approx(10956.0)
+    assert choose_drawdown_peak(peak, [10506.66], both_fake) == pytest.approx(10956.0)
