@@ -171,6 +171,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <p class="refresh">Paper only. Need 20-30 closed calls before this means much. It does not change the crypto account.</p>
   </div>
 
+  <div class="card" id="copy-pot" style="margin-bottom: 16px;">
+    <h2>Copy pot</h2>
+    <div id="copy-pot-body" style="color:var(--muted)">Loading…</div>
+    <p class="refresh">Paper only. A $1,000 pot that copies one public stock-perp wallet. It does not change the main account.</p>
+  </div>
+
   <div class="card" id="year-pnl" style="margin-bottom: 20px; overflow-x: auto;">
     <h2 id="year-pnl-title">This year's closed P&amp;L</h2>
     <div id="year-pnl-body" style="color:var(--muted)">Loading…</div>
@@ -419,6 +425,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             + (peter.funding || 'Funding is ignored.')
             + halt
             + ' Need 20-30 closed calls before this means much.';
+        }
+        const copyEl = document.getElementById('copy-pot-body');
+        if (copyEl) {
+          const pot = data.copy_pot || {};
+          const potMoney = (value) => value == null ? '—' : '$' + Number(value).toFixed(2);
+          const openNames = (pot.open_positions || []).map(row =>
+            row.symbol + ' ' + row.side + ' ' + potMoney(row.notional)
+          );
+          const lastFills = (pot.recent_fills || []).map(row =>
+            row.symbol + ' ' + row.side
+          );
+          const halt = pot.halted ? ' New copies are paused because this pot is down 30%.' : '';
+          copyEl.textContent = 'Equity ' + potMoney(pot.equity) + ' of ' + potMoney(pot.budget)
+            + '. P&L ' + potMoney(pot.pnl)
+            + '. Drawdown ' + (pot.drawdown_pct == null ? '—' : Number(pot.drawdown_pct).toFixed(1) + '%')
+            + '. ' + (openNames.join(', ') || 'No open positions.')
+            + ' Last fills: ' + (lastFills.join(', ') || 'none yet.')
+            + halt
+            + ' Paper only. Separate from the main account.';
         }
         const deskEl = document.getElementById('desk-results-body');
         if (deskEl) {
@@ -694,6 +719,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     get_metrics: Callable[[], bytes] = lambda: b"# no metrics\n"
     get_performance: Callable[[], dict[str, Any]] = lambda: {}
     get_trades: Callable[[], dict[str, Any]] = lambda: {"trades": []}
+    get_copy_pot: Callable[[], dict[str, Any]] = lambda: {"fills": []}
     get_copy_test: Callable[[], dict[str, Any]] = lambda: {"summary": [], "trades": []}
     get_research: Callable[[], dict[str, Any]] = lambda: {"ran": False, "rows": []}
     touch_heartbeat: Callable[[], None] | None = None
@@ -788,6 +814,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send(json.dumps(data).encode(), "application/json")
             except Exception as exc:
                 self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
+        elif path == "/api/copy-pot":
+            try:
+                getter = getattr(type(self), "get_copy_pot", None)
+                data = getter() if getter is not None else {"fills": []}
+                self._send(json.dumps(data).encode(), "application/json")
+            except Exception as exc:
+                self._send(json.dumps({"error": str(exc)}).encode(), "application/json", 500)
         elif path == "/api/research":
             try:
                 getter = getattr(type(self), "get_research", None)
@@ -861,6 +894,7 @@ class DashboardServer:
         get_metrics: Callable[[], bytes] | None = None,
         get_performance: Callable[[], dict[str, Any]] | None = None,
         get_trades: Callable[[], dict[str, Any]] | None = None,
+        get_copy_pot: Callable[[], dict[str, Any]] | None = None,
         get_copy_test: Callable[[], dict[str, Any]] | None = None,
         get_research: Callable[[], dict[str, Any]] | None = None,
         touch_heartbeat: Callable[[], None] | None = None,
@@ -872,6 +906,7 @@ class DashboardServer:
         self._get_metrics = get_metrics or (lambda: b"# no metrics\n")
         self._get_performance = get_performance or (lambda: {})
         self._get_trades = get_trades or (lambda: {"trades": []})
+        self._get_copy_pot = get_copy_pot or (lambda: {"fills": []})
         self._get_copy_test = get_copy_test or (lambda: {"summary": [], "trades": []})
         self._get_research = get_research or (lambda: {"ran": False, "rows": []})
         self._touch_heartbeat = touch_heartbeat
@@ -885,6 +920,7 @@ class DashboardServer:
         handler.get_metrics = self._get_metrics  # type: ignore
         handler.get_performance = self._get_performance  # type: ignore
         handler.get_trades = self._get_trades  # type: ignore
+        handler.get_copy_pot = self._get_copy_pot  # type: ignore
         handler.get_copy_test = self._get_copy_test  # type: ignore
         handler.get_research = self._get_research  # type: ignore
         handler.touch_heartbeat = self._touch_heartbeat  # type: ignore

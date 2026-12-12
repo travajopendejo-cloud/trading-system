@@ -1,0 +1,14 @@
+# Paper copy pot. It mirrors one public Hyperliquid wallet's stock perps.
+# There is no private key and no live order. The wallet address is public.
+#
+# Scale is pot_usd divided by that wallet's stock-dex account value, unless
+# fixed_scale is set to a positive number.
+
+wallet: "0xccf135ab352d561a15eb7be2a243cc4fcb7f0ab1"
+dex: "xyz"
+pot_usd: 1000
+fixed_scale: null
+max_leverage: 5
+name_cap_pct: 0.20
+max_drawdown_pct: 0.30
+taker_fee: 0.00045
