@@ -426,25 +426,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             + halt
             + ' Need 20-30 closed calls before this means much.';
         }
-        const copyEl = document.getElementById('copy-pot-body');
-        if (copyEl) {
-          const pot = data.copy_pot || {};
-          const potMoney = (value) => value == null ? '—' : '$' + Number(value).toFixed(2);
-          const openNames = (pot.open_positions || []).map(row =>
-            row.symbol + ' ' + row.side + ' ' + potMoney(row.notional)
-          );
-          const lastFills = (pot.recent_fills || []).map(row =>
-            row.symbol + ' ' + row.side
-          );
-          const halt = pot.halted ? ' New copies are paused because this pot is down 30%.' : '';
-          copyEl.textContent = 'Equity ' + potMoney(pot.equity) + ' of ' + potMoney(pot.budget)
-            + '. P&L ' + potMoney(pot.pnl)
-            + '. Drawdown ' + (pot.drawdown_pct == null ? '—' : Number(pot.drawdown_pct).toFixed(1) + '%')
-            + '. ' + (openNames.join(', ') || 'No open positions.')
-            + ' Last fills: ' + (lastFills.join(', ') || 'none yet.')
-            + halt
-            + ' Paper only. Separate from the main account.';
-        }
         const deskEl = document.getElementById('desk-results-body');
         if (deskEl) {
           const desk = data.hyperliquid || {};
@@ -475,6 +456,26 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             ? rows.map(row => row.symbol + ': ' + row.reason).join(' | ')
             : 'No skipped tokens yet.';
         }
+      }
+
+      const copyPotEl = document.getElementById('copy-pot-body');
+      if (copyPotEl) {
+        const pot = data.copy_pot || {};
+        const potMoney = (value) => value == null ? '—' : '$' + Number(value).toFixed(2);
+        const openNames = (pot.open_positions || []).map(row =>
+          row.symbol + ' ' + row.side + ' ' + potMoney(row.notional)
+        );
+        const lastFills = (pot.recent_fills || []).map(row =>
+          row.symbol + ' ' + row.side
+        );
+        const copyHalt = pot.halted ? ' New copies are paused because this pot is down 30%.' : '';
+        copyPotEl.textContent = 'Equity ' + potMoney(pot.equity) + ' of ' + potMoney(pot.budget)
+          + '. P&L ' + potMoney(pot.pnl)
+          + '. Drawdown ' + (pot.drawdown_pct == null ? '—' : Number(pot.drawdown_pct).toFixed(1) + '%')
+          + '. ' + (openNames.join(', ') || 'No open positions.')
+          + ' Last fills: ' + (lastFills.join(', ') || 'none yet.')
+          + copyHalt
+          + ' Paper only. Separate from the main account.';
       }
 
       const equity = data.equity ?? 0;
