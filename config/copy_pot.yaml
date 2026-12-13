@@ -1,14 +1,47 @@
-# Paper copy pot. It mirrors one public Hyperliquid wallet's stock perps.
-# There is no private key and no live order. The wallet address is public.
+# Paper copy pots. Each one mirrors a public Hyperliquid wallet.
+# There is no private key and no live order. The addresses below are public.
 #
-# Scale is pot_usd divided by that wallet's stock-dex account value, unless
-# fixed_scale is set to a positive number.
+# Scale is that pot's pot_usd divided by the wallet's clearinghouse account
+# value (stock dex for the stock pot, main dex for the crypto pots), unless
+# fixed_scale is a positive number.
+#
+# The stock pot keeps the blob name "copy_pot" so an existing ledger loads
+# unchanged. The crypto pots use their own blobs.
 
-wallet: "0xccf135ab352d561a15eb7be2a243cc4fcb7f0ab1"
-dex: "xyz"
-pot_usd: 1000
-fixed_scale: null
-max_leverage: 5
-name_cap_pct: 0.20
-max_drawdown_pct: 0.30
-taker_fee: 0.00045
+pots:
+  - id: stocks
+    label: Stock copy pot
+    wallet: "0xccf135ab352d561a15eb7be2a243cc4fcb7f0ab1"
+    dex: xyz
+    market: stock
+    blob: copy_pot
+    pot_usd: 1000
+    fixed_scale: null
+    max_leverage: 5
+    name_cap_pct: 0.20
+    max_drawdown_pct: 0.30
+    taker_fee: 0.00045
+
+  - id: crypto-a
+    label: Crypto pot A
+    wallet: "0xb45f5c538dd6573cae750d29b22117e45e0f9a6d"
+    dex: ""
+    market: crypto
+    pot_usd: 1000
+    fixed_scale: null
+    max_leverage: 5
+    name_cap_pct: 0.20
+    max_drawdown_pct: 0.30
+    taker_fee: 0.00045
+
+  - id: crypto-b
+    label: Crypto pot B
+    wallet: "0x8fc7c0442e582bca195978c5a4fdec2e7c5bb0f7"
+    dex: ""
+    market: crypto
+    pot_usd: 1000
+    fixed_scale: null
+    max_leverage: 5
+    name_cap_pct: 0.20
+    max_drawdown_pct: 0.30
+    taker_fee: 0.00045

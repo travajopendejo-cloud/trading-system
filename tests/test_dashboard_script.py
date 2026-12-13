@@ -39,15 +39,41 @@ def _status():
         "positions": [],
         "closed_trades": [],
         "trade_log": [],
-        "copy_pot": {
-            "equity": 1000.25,
-            "budget": 1000,
-            "pnl": 0.25,
-            "drawdown_pct": 0,
-            "halted": False,
-            "open_positions": [],
-            "recent_fills": [],
-        },
+        "copy_pots": [
+            {
+                "id": "stocks",
+                "label": "Stock copy pot",
+                "equity": 1000.25,
+                "budget": 1000,
+                "pnl": 0.25,
+                "drawdown_pct": 0,
+                "halted": False,
+                "open_count": 0,
+                "recent_fills": [],
+            },
+            {
+                "id": "crypto-a",
+                "label": "Crypto pot A",
+                "equity": 1000.00,
+                "budget": 1000,
+                "pnl": 0,
+                "drawdown_pct": 1.5,
+                "halted": False,
+                "open_count": 2,
+                "recent_fills": [{"symbol": "BTC", "side": "sell"}],
+            },
+            {
+                "id": "crypto-b",
+                "label": "Crypto pot B",
+                "equity": 1010.50,
+                "budget": 1000,
+                "pnl": 10.50,
+                "drawdown_pct": 0,
+                "halted": False,
+                "open_count": 1,
+                "recent_fills": [],
+            },
+        ],
     }
 
 
@@ -164,7 +190,11 @@ def test_headless_dashboard_renders_equity_and_copy_pot():
         page = result.stdout
         # Locale may insert a thousands separator. The cents must still show.
         assert "516.51" in page
-        assert "Equity $1000.25 of $1000.00" in page
+        assert "Stock copy pot: Equity $1000.25 of $1000.00" in page
+        assert "Crypto pot A: Equity $1000.00 of $1000.00" in page
+        assert "Crypto pot B: Equity $1010.50 of $1000.00" in page
+        assert "2 open positions" in page
+        assert "1 open position." in page
         assert "Loading…" not in page
         for token in ("SyntaxError", "Uncaught", "already been declared"):
             assert token not in result.stderr, result.stderr[-1500:]

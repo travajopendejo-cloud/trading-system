@@ -24,7 +24,7 @@ from core.peter_calls import PeterCalls
 from core.stock_benchmark import StockPot, load_stock_config
 from core.live_prices import cached_quote
 from core.live_prices import quote as live_quote
-from core.copy_pot import CopyPot
+from core.copy_pot import CopyPots
 from core.hyperliquid_desk import HyperliquidDesk
 from core.hyperliquid_research import maybe_run as maybe_run_research
 from core.positions import coin_position, entry_from_orders, unrealized_pnl
@@ -143,7 +143,8 @@ class Orchestrator:
             min_interval=1.0 / insider["requests_per_second"],
         )
         self.peter = PeterCalls(lambda: self.store)
-        self.copy_pot = CopyPot(lambda: self.store)
+        self.copy_pots = CopyPots(lambda: self.store)
+        self.copy_pot = self.copy_pots.get("stocks") or self.copy_pots.pots[0]
         self._hyperliquid_task: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -327,7 +328,7 @@ class Orchestrator:
             except Exception as exc:
                 logger.warning("peter_calls_failed", error=str(exc))
             try:
-                await asyncio.to_thread(self.copy_pot.tick)
+                await asyncio.to_thread(self.copy_pots.tick)
             except Exception as exc:
                 logger.warning("copy_pot_failed", error=str(exc))
             await asyncio.sleep(60)
@@ -502,34 +503,23 @@ class Orchestrator:
             "stocks": self.stocks.status(),
             "insider": self.insider.status(),
             "peter_calls": self.peter.status(comparisons=self._peter_compare()),
-            "copy_pot": self._copy_pot_status(),
+            "copy_pots": self._copy_pot_status(),
         }
 
-    def _copy_pot_status(self) -> dict:
-        """The small card. The full fill list is /api/copy-pot."""
+    def _copy_pot_status(self) -> list:
+        """One small card per pot. The full fill list is /api/copy-pot."""
         try:
-            return self.copy_pot.status()
+            return self.copy_pots.status_cards()
         except Exception as exc:
             logger.warning("copy_pot_status_failed", error=str(exc))
-            return {
-                "label": "Copy pot",
-                "paper": True,
-                "budget": 1000,
-                "equity": 1000,
-                "pnl": 0,
-                "drawdown_pct": 0,
-                "halted": False,
-                "open_positions": [],
-                "recent_fills": [],
-                "note": "Paper only. This pot does not change the main account.",
-            }
+            return []
 
     def get_copy_pot(self) -> dict:
         try:
-            return self.copy_pot.full_state()
+            return self.copy_pots.full_state()
         except Exception as exc:
             logger.warning("copy_pot_history_failed", error=str(exc))
-            return {"fills": [], "paper": True}
+            return {"paper": True, "pots": []}
 
     def _tick_benchmark(self, book_equity: float | None) -> None:
         """One monthly Bitcoin buy from the mark already in memory. No new download."""

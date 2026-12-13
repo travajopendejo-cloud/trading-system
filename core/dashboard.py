@@ -171,10 +171,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <p class="refresh">Paper only. Need 20-30 closed calls before this means much. It does not change the crypto account.</p>
   </div>
 
-  <div class="card" id="copy-pot" style="margin-bottom: 16px;">
-    <h2>Copy pot</h2>
-    <div id="copy-pot-body" style="color:var(--muted)">Loading…</div>
-    <p class="refresh">Paper only. A $1,000 pot that copies one public stock-perp wallet. It does not change the main account.</p>
+  <div class="card" id="copy-pots" style="margin-bottom: 16px;">
+    <h2>Copy pots</h2>
+    <div id="copy-pots-body" style="color:var(--muted)">Loading…</div>
+    <p class="refresh">Paper only. Each pot is separate from the others and from the main account. Full fills are at /api/copy-pot.</p>
   </div>
 
   <div class="card" id="year-pnl" style="margin-bottom: 20px; overflow-x: auto;">
@@ -458,24 +458,33 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
       }
 
-      const copyPotEl = document.getElementById('copy-pot-body');
-      if (copyPotEl) {
-        const pot = data.copy_pot || {};
+      const copyPotsEl = document.getElementById('copy-pots-body');
+      if (copyPotsEl) {
         const potMoney = (value) => value == null ? '—' : '$' + Number(value).toFixed(2);
-        const openNames = (pot.open_positions || []).map(row =>
-          row.symbol + ' ' + row.side + ' ' + potMoney(row.notional)
-        );
-        const lastFills = (pot.recent_fills || []).map(row =>
-          row.symbol + ' ' + row.side
-        );
-        const copyHalt = pot.halted ? ' New copies are paused because this pot is down 30%.' : '';
-        copyPotEl.textContent = 'Equity ' + potMoney(pot.equity) + ' of ' + potMoney(pot.budget)
-          + '. P&L ' + potMoney(pot.pnl)
-          + '. Drawdown ' + (pot.drawdown_pct == null ? '—' : Number(pot.drawdown_pct).toFixed(1) + '%')
-          + '. ' + (openNames.join(', ') || 'No open positions.')
-          + ' Last fills: ' + (lastFills.join(', ') || 'none yet.')
-          + copyHalt
-          + ' Paper only. Separate from the main account.';
+        const pots = Array.isArray(data.copy_pots) && data.copy_pots.length
+          ? data.copy_pots
+          : (data.copy_pot ? [data.copy_pot] : []);
+        const copyPotLine = (pot) => {
+          const lastFills = (pot.recent_fills || []).map(row => row.symbol + ' ' + row.side);
+          const count = pot.open_count != null ? Number(pot.open_count) : (pot.open_positions || []).length;
+          const copyHalt = pot.halted ? ' New copies are paused because this pot is down 30%.' : '';
+          return (pot.label || 'Copy pot') + ': Equity ' + potMoney(pot.equity) + ' of ' + potMoney(pot.budget)
+            + '. P&L ' + potMoney(pot.pnl)
+            + '. Drawdown ' + (pot.drawdown_pct == null ? '—' : Number(pot.drawdown_pct).toFixed(1) + '%')
+            + '. ' + count + ' open position' + (count === 1 ? '' : 's')
+            + '. Last fills: ' + (lastFills.join(', ') || 'none yet.')
+            + copyHalt;
+        };
+        copyPotsEl.replaceChildren();
+        if (!pots.length) {
+          copyPotsEl.textContent = 'No copy pots.';
+        } else {
+          pots.forEach(pot => {
+            const line = document.createElement('div');
+            line.textContent = copyPotLine(pot);
+            copyPotsEl.appendChild(line);
+          });
+        }
       }
 
       const equity = data.equity ?? 0;
