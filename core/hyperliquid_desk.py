@@ -97,7 +97,18 @@ def position_notional(
     scale: float = 1.0,
     risk_fraction: float | None = None,
 ) -> float:
-    """Dollar size whose stop loses at most the risk fraction, and never above 10x."""
+    """Dollar size whose stop loses at most the risk fraction of desk equity, never above 10x.
+
+    Size is risk_fraction * equity / stop_pct, then the 10x leverage ceiling.
+    There is no separate dollar cap. On the desk's $1,000 stake, normal mode
+    is $500 at a 3% stop and $375 at a 4% stop (half of that on probation).
+    A $1,000 notional at those stops would lose 3% or 4% of the stake, which
+    is past the 1.5% rule, so the size stays on the risk budget.
+
+    ``scale`` is the portfolio guard. After a 10% account drawdown it is 0.5
+    and the leverage ceiling falls from 10x to 5x. A size already under that
+    ceiling, which the 3% and 4% stops are, does not shrink further.
+    """
     if equity <= 0 or stop_pct <= 0 or scale <= 0:
         return 0.0
     risk = RISK_FRACTION if risk_fraction is None else float(risk_fraction)
