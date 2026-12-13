@@ -1,7 +1,9 @@
 """Hyperliquid perps paper desk. Public prices only. No keys and no live orders.
 
-The desk has its own $1,000. Leverage stays at or below 10x. A stop is sized so
-a hit loses at most 1.5% of the desk. Meme bots are not part of this.
+The desk started with $1,000. A recorded paper deposit on 13 Dec 2026 adds
+$4,000, so the stake put in is $5,000. That deposit is capital, not a profit.
+Leverage stays at or below 10x. A stop is sized so a hit loses at most 1.5% of
+the desk. Meme bots are not part of this.
 """
 
 from __future__ import annotations
@@ -17,6 +19,17 @@ logger = logging.getLogger(__name__)
 INFO_URL = "https://api.hyperliquid.xyz/info"
 COINS = ("BTC", "ETH", "SOL", "HYPE")
 DESK_CAPITAL = 1000.0
+# Paper capital added after the desk was already trading. The id makes the
+# credit one-time. The timestamp is the owner's decision, not the restart.
+STAKE_TOP_UPS = (
+    {
+        "id": "2026-12-13-top-up",
+        "amount": 4000.0,
+        "at": "2026-12-13T18:00:00Z",
+        "note": "paper capital top-up",
+    },
+)
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 MAX_LEVERAGE = 10.0
 RISK_FRACTION = 0.015
 PROBATION_RISK = 0.0075
@@ -91,6 +104,29 @@ def parse_candles(payload: Any) -> list[dict[str, float]]:
     return rows
 
 
+def _money(amount: float) -> str:
+    if abs(float(amount) - round(float(amount))) < 0.001:
+        return f"${float(amount):,.0f}"
+    return f"${float(amount):,.2f}"
+
+
+def stake_text(contributed: float, deposits: list) -> str:
+    """'Stake $5,000 (incl. $4,000 top-up on Dec 13)'."""
+    line = f"Stake {_money(contributed)}"
+    rows = [row for row in deposits if isinstance(row, dict)]
+    if not rows:
+        return line
+    amount = sum(float(row.get("amount") or 0) for row in rows)
+    stamp = str(rows[-1].get("at") or "")
+    when = stamp[:10]
+    try:
+        day = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        when = f"{_MONTHS[day.month - 1]} {day.day}"
+    except ValueError:
+        pass
+    return f"{line} (incl. {_money(amount)} top-up on {when})"
+
+
 def position_notional(
     equity: float,
     stop_pct: float,
@@ -100,10 +136,11 @@ def position_notional(
     """Dollar size whose stop loses at most the risk fraction of desk equity, never above 10x.
 
     Size is risk_fraction * equity / stop_pct, then the 10x leverage ceiling.
-    There is no separate dollar cap. On the desk's $1,000 stake, normal mode
-    is $500 at a 3% stop and $375 at a 4% stop (half of that on probation).
-    A $1,000 notional at those stops would lose 3% or 4% of the stake, which
-    is past the 1.5% rule, so the size stays on the risk budget.
+    There is no separate dollar cap. On $1,000 of equity, normal mode is $500
+    at a 3% stop and $375 at a 4% stop (half of that on probation). The same
+    fractions apply after the stake top-up, because size follows equity. A
+    $1,000 notional at those stops on a $1,000 stake would lose 3% or 4%,
+    which is past the 1.5% rule, so the size stays on the risk budget.
 
     ``scale`` is the portfolio guard. After a 10% account drawdown it is 0.5
     and the leverage ceiling falls from 10x to 5x. A size already under that
@@ -200,6 +237,7 @@ class HyperliquidDesk:
         self.guard = guard
         self.initial = DESK_CAPITAL
         self.cash = DESK_CAPITAL
+        self.deposits: list[dict] = []
         self.positions: dict[str, dict] = {}
         self.long_realized = 0.0
         self.short_realized = 0.0
@@ -224,6 +262,15 @@ class HyperliquidDesk:
         self._last_funding_at: datetime | None = None
         self._loaded = False
         self._last_candle_pull: datetime | None = None
+
+    @property
+    def deposited(self) -> float:
+        return sum(float(row.get("amount") or 0) for row in self.deposits)
+
+    @property
+    def contributed(self) -> float:
+        """Original stake plus recorded paper deposits. This is the return base."""
+        return float(self.initial) + self.deposited
 
     @property
     def risk_fraction(self) -> float:
@@ -442,11 +489,18 @@ class HyperliquidDesk:
         wins = sum(1 for row in self.closed if row["pnl"] > 0)
         realized = self.long_realized + self.short_realized
         open_pnl = equity - self.cash
+        contributed = self.contributed
+        return_pct = None if contributed <= 0 else round((equity - contributed) / contributed * 100.0, 2)
         return {
             "label": "Paper forward test",
             "equity": round(equity, 2),
             "equity_includes_open_trades": True,
             "initial": self.initial,
+            "contributed": round(contributed, 2),
+            "deposited": round(self.deposited, 2),
+            "deposits": [dict(row) for row in self.deposits],
+            "stake_line": stake_text(contributed, self.deposits),
+            "return_pct": return_pct,
             "realized_pnl": round(realized, 2),
             "open_pnl": round(open_pnl, 2),
             "long_pnl": round(long_pnl, 2),
@@ -571,10 +625,51 @@ class HyperliquidDesk:
                 return False
         return True
 
+    def apply_top_ups(self, quotes: dict[str, dict] | None = None) -> bool:
+        """Credit each new paper deposit once, and scale the brake with it.
+
+        Cash increases by the deposit. Realized P&L, closes, and probation do
+        not. If a brake baseline already exists, it is multiplied by
+        (equity after / equity before), so the percent gap to the 15% pause
+        stays the same. A deposit cannot trip the brake or give it more room.
+        """
+        seen = {str(row.get("id")) for row in self.deposits}
+        pending = [row for row in STAKE_TOP_UPS if row["id"] not in seen]
+        if not pending:
+            return False
+        marks = self.last_quotes if quotes is None else quotes
+        if not self._marks_ready(marks):
+            return False
+        equity_before = self.mark_equity(marks)
+        if equity_before <= 0:
+            return False
+        added = sum(float(row["amount"]) for row in pending)
+        baseline_before = None if self.brake_baseline is None else float(self.brake_baseline)
+        baseline_after = None
+        if baseline_before is not None:
+            baseline_after = round(baseline_before * ((equity_before + added) / equity_before), 2)
+            self.brake_baseline = baseline_after
+        for row in pending:
+            self.deposits.append(
+                {
+                    "id": row["id"],
+                    "amount": float(row["amount"]),
+                    "at": row["at"],
+                    "note": row.get("note") or "",
+                    "equity_before": round(equity_before, 2),
+                    "baseline_before": None if baseline_before is None else round(baseline_before, 2),
+                    "baseline_after": baseline_after,
+                }
+            )
+        self.cash += added
+        self._persist()
+        return True
+
     def _sync_guard(self, quotes: dict[str, dict], now: datetime | None = None) -> None:
         """15% desk brake from the saved baseline. Checked in probation and after a restart."""
         if not self._marks_ready(quotes):
             return
+        self.apply_top_ups(quotes)
         equity = self.mark_equity(quotes)
         if equity <= 0:
             return
@@ -655,6 +750,7 @@ class HyperliquidDesk:
                 "fees_paid": self.fees_paid,
                 "funding_paid": self.funding_paid,
                 "closed": self.closed,
+                "deposits": self.deposits,
                 "positions": rows,
             },
         )
@@ -681,6 +777,7 @@ class HyperliquidDesk:
         self.fees_paid = float(saved.get("fees_paid", 0))
         self.funding_paid = float(saved.get("funding_paid", 0))
         self.closed = list(saved.get("closed") or [])[-200:]
+        self.deposits = [dict(row) for row in (saved.get("deposits") or []) if isinstance(row, dict)]
         if isinstance(saved.get("params"), dict):
             self.params.update(saved["params"])
         self.positions = {}
@@ -700,6 +797,7 @@ class HyperliquidDesk:
                 "funded_at": datetime.fromisoformat(row.get("funded_at") or row["opened_at"]),
             }
         self._apply_saved_research()
+        self.apply_top_ups()
         self._persist()
 
     def _apply_saved_research(self) -> None:

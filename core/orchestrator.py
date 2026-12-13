@@ -257,6 +257,10 @@ class Orchestrator:
             get_research=self.get_research,
             touch_heartbeat=self.touch_heartbeat,
         )
+        # Load the desk before the dashboard can persist a fresh book over it.
+        self.hyperliquid.load()
+        self._restore_marks()
+        self.hyperliquid.apply_top_ups()
         self.dashboard.start()
 
         try:
@@ -271,8 +275,6 @@ class Orchestrator:
 
         self._monitor_task = asyncio.create_task(self._monitor_loop())
         self._ensure_runtime_state()
-        self.hyperliquid.load()
-        self._restore_marks()
         self._hyperliquid_task = asyncio.create_task(self._run_hyperliquid())
         logger.info("orchestrator_started", bots=list(self.bots.keys()), dashboard="http://localhost:8080")
 
@@ -571,7 +573,8 @@ class Orchestrator:
     def _peter_compare(self) -> dict:
         desk = None
         try:
-            desk = float(self.hyperliquid.mark_equity())
+            # Deposits are capital. Peter's comparison keeps the trading result.
+            desk = float(self.hyperliquid.mark_equity()) - float(self.hyperliquid.deposited)
         except Exception:
             desk = None
         benchmark = None
@@ -1269,13 +1272,22 @@ class Orchestrator:
             report["allocation_pct"] = round(float(row["pct"]), 1)
             bots.append(report)
         desk = getattr(self, "hyperliquid", None)
-        if desk is not None and (desk.positions or desk.closed or abs(desk.cash - desk.initial) > 0.01):
+        if desk is not None:
+            desk.apply_top_ups()
+        # The original $1,000 slice is inside the $10,000 account. A later deposit
+        # is new capital, so the headline only picks up the desk's trading P&L.
+        desk_live = desk is not None and (
+            desk.positions or desk.closed or abs(desk.cash - desk.contributed) > 0.01
+        )
+        if desk_live:
             for report in bots:
                 if report["key"] != "hyperliquid":
                     continue
                 equity = desk.mark_equity()
+                pnl = equity - float(desk.contributed)
                 report["equity"] = round(equity, 2)
-                report["total_pnl"] = round(equity - float(report["starting_equity"]), 2)
+                report["total_pnl"] = round(pnl, 2)
+                report["starting_equity"] = round(float(desk.contributed), 2)
         for report in bots:
             if report["key"] == "hyperliquid":
                 continue

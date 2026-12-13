@@ -64,7 +64,10 @@ def test_desk_status_does_not_replace_a_miss_with_the_entry(monkeypatch):
     monkeypatch.setattr(prices, "fetch_all_mids", lambda: (_ for _ in ()).throw(OSError("down")))
     monkeypatch.setattr(prices, "fetch_fallback", lambda coin: None)
     now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+    from core.hyperliquid_desk import STAKE_TOP_UPS
+
     desk = HyperliquidDesk(lambda: StateStore.local())
+    desk.deposits = [dict(row) for row in STAKE_TOP_UPS]
     desk.cash = 1000
     desk.positions = {
         "BTC": {
