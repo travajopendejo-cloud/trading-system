@@ -75,6 +75,88 @@ def test_size_respects_the_stop_risk_and_the_ten_times_cap():
     assert position_notional(1000, 0) == 0
 
 
+def test_normal_mode_cannot_reach_one_thousand_without_breaking_the_risk_rule():
+    """The 1.5% rule, not a hidden dollar cap, is what keeps a trade under $1,000.
+
+    Live stops are 3% (mean reversion) and 4% (trend). On the desk's own
+    stake those stops risk $15 in normal mode and $7.50 on probation.
+    Forcing a $1,000 position would risk $30 or $40.
+    """
+    from core.hyperliquid_desk import PROBATION_RISK, REVERT_STOP, RISK_FRACTION, TREND_STOP
+    from core.hyperliquid_research import MAX_DRAWDOWN
+
+    stake = 1000.0
+    # Account equity on 13 Dec 2026. The desk does not size off this number.
+    account = 10526.82
+    live_desk = 884.50
+    assert RISK_FRACTION == 0.015
+    assert PROBATION_RISK == 0.0075
+    assert MAX_LEVERAGE == 10
+    assert MAX_DRAWDOWN == 30
+    assert REVERT_STOP == 0.03
+    assert TREND_STOP == 0.04
+
+    normal = {
+        REVERT_STOP: position_notional(stake, REVERT_STOP),
+        TREND_STOP: position_notional(stake, TREND_STOP),
+    }
+    assert normal[REVERT_STOP] == 500
+    assert normal[TREND_STOP] == 375
+    for stop, sized in normal.items():
+        assert sized < 1000
+        assert sized * stop == pytest.approx(RISK_FRACTION * stake)
+        assert sized <= MAX_LEVERAGE * stake
+        # A $1,000 fill at the same stop loses more than 1.5% of the stake.
+        assert 1000 * stop > RISK_FRACTION * stake
+
+    # Even the whole ~$10.5k account would still be inside 1.5% at a $1,000
+    # fill, because $30 or $40 is less than 1.5% of $10,526.82. The desk's
+    # risk budget is its own stake, so that larger base is not used.
+    assert 1000 * REVERT_STOP < RISK_FRACTION * account
+    assert position_notional(account, TREND_STOP) == pytest.approx(RISK_FRACTION * account / TREND_STOP)
+    assert position_notional(account, TREND_STOP) > 1000
+
+    # Current desk mark, normal mode, still well under $1,000.
+    assert position_notional(live_desk, REVERT_STOP) == pytest.approx(442.25)
+    assert position_notional(live_desk, TREND_STOP) == pytest.approx(331.6875)
+    probation = position_notional(live_desk, REVERT_STOP, risk_fraction=PROBATION_RISK)
+    assert probation == pytest.approx(position_notional(live_desk, REVERT_STOP) / 2)
+    assert probation * REVERT_STOP == pytest.approx(PROBATION_RISK * live_desk)
+
+    # Normal mode does reach $1,000 when a stop is 1.5% of price: that loses
+    # exactly $15 on the $1,000 stake, at 1x, under the 10x cap. The live
+    # 3% and 4% stops are wider than that, so they do not.
+    assert position_notional(stake, RISK_FRACTION) == pytest.approx(1000)
+    assert position_notional(stake, RISK_FRACTION) * RISK_FRACTION == pytest.approx(15)
+    assert position_notional(stake, RISK_FRACTION) <= MAX_LEVERAGE * stake
+    assert position_notional(stake, RISK_FRACTION, risk_fraction=PROBATION_RISK) == pytest.approx(500)
+
+    # 10% drawdown cuts the leverage ceiling in half. It binds for a 0.1% stop
+    # and does not bind for the live 4% stop, which is already under 5x.
+    assert position_notional(stake, 0.001, scale=0.5) == 5 * stake
+    assert position_notional(stake, TREND_STOP, scale=0.5) == normal[TREND_STOP]
+    guard = PortfolioGuard()
+    guard.update_portfolio(10_000)
+    guard.update_portfolio(9_000)
+    assert guard.state == "halved"
+    assert guard.exposure_scale("hyperliquid") == 0.5
+
+    desk = HyperliquidDesk()
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    closes = [float(i) for i in range(1, 30)]
+    desk.on_market({"BTC": {"mid": closes[-1], "funding": 0}}, {"BTC": _bars(closes, 0.2)}, now)
+    opened = desk.positions["BTC"]
+    assert opened["signal"] == "trend"
+    assert opened["notional"] == pytest.approx(375)
+    assert opened["notional"] * opened["stop_pct"] == pytest.approx(15)
+    assert opened["leverage"] <= 10
+
+    probation_desk = HyperliquidDesk()
+    probation_desk.probation = True
+    probation_desk.on_market({"BTC": {"mid": closes[-1], "funding": 0}}, {"BTC": _bars(closes, 0.2)}, now)
+    assert probation_desk.positions["BTC"]["notional"] == pytest.approx(187.5)
+
+
 def test_public_context_parser_keeps_the_four_coins():
     payload = [
         {"universe": [{"name": "BTC"}, {"name": "DOGE"}, {"name": "ETH"}]},
