@@ -52,7 +52,11 @@ def test_results_card_shows_long_and_short_pnl_fees_and_funding():
     assert "Realized P&L" in DASHBOARD_HTML
     assert "Open P&L" in DASHBOARD_HTML
     assert page["equity_includes_open_trades"] is True
-    assert page["equity"] == pytest.approx(page["initial"] + page["realized_pnl"] + page["open_pnl"], abs=0.05)
+    assert page["equity"] == pytest.approx(
+        page["initial"] + page["deposited"] + page["realized_pnl"] + page["open_pnl"],
+        abs=0.05,
+    )
+    assert "stake_line" in DASHBOARD_HTML
 
 
 def test_allocation_moves_one_thousand_from_trend_to_the_desk():
@@ -147,14 +151,15 @@ def test_normal_mode_cannot_reach_one_thousand_without_breaking_the_risk_rule():
     desk.on_market({"BTC": {"mid": closes[-1], "funding": 0}}, {"BTC": _bars(closes, 0.2)}, now)
     opened = desk.positions["BTC"]
     assert opened["signal"] == "trend"
-    assert opened["notional"] == pytest.approx(375)
-    assert opened["notional"] * opened["stop_pct"] == pytest.approx(15)
+    # The top-up is already in cash, so this open is sized on the $5,000 stake.
+    assert opened["notional"] == pytest.approx(0.015 * 5000 / 0.04)
+    assert opened["notional"] * opened["stop_pct"] == pytest.approx(0.015 * 5000)
     assert opened["leverage"] <= 10
 
     probation_desk = HyperliquidDesk()
     probation_desk.probation = True
     probation_desk.on_market({"BTC": {"mid": closes[-1], "funding": 0}}, {"BTC": _bars(closes, 0.2)}, now)
-    assert probation_desk.positions["BTC"]["notional"] == pytest.approx(187.5)
+    assert probation_desk.positions["BTC"]["notional"] == pytest.approx(0.0075 * 5000 / 0.04)
 
 
 def test_public_context_parser_keeps_the_four_coins():
@@ -241,3 +246,147 @@ def test_stop_funding_liquidation_and_the_trade_log():
     guard.update_bot("hyperliquid", 1000)
     guard.update_bot("hyperliquid", 800)
     assert "hyperliquid" in guard.paused_bots
+
+
+def test_top_up_scales_the_brake_and_leaves_pnl_and_probation_alone():
+    from core.hyperliquid_desk import stake_text
+
+    store = StateStore.local()
+    desk = HyperliquidDesk(lambda: store)
+    desk.probation = True
+    desk.closed = [{"side": "long", "pnl": -1.0, "signal": "trend"}] * 22
+    desk.long_realized = -206.74
+    desk.short_realized = 0.0
+    desk.cash = 1000.0 - 206.74
+    desk.brake_baseline = 821.05
+    desk.brake_baseline_set_at = "2026-12-05T12:28:49Z"
+    # Open profit makes equity $886 before the deposit. 92.74 on a $927.40 long.
+    desk.positions = {
+        "BTC": {
+            "side": "long",
+            "signal": "mean_reversion",
+            "entry": 100.0,
+            "notional": 927.4,
+            "stop": 97.0,
+            "stop_pct": 0.03,
+            "leverage": 1.0,
+            "opened_at": datetime(2026, 12, 5, tzinfo=timezone.utc),
+            "funded_at": datetime(2026, 12, 5, tzinfo=timezone.utc),
+        }
+    }
+    quotes = {"BTC": {"mid": 110.0, "funding": 0.0}}
+    equity_before = desk.mark_equity(quotes)
+    assert equity_before == pytest.approx(886.0)
+    assert desk.apply_top_ups(quotes) is True
+    assert desk.apply_top_ups(quotes) is False
+    factor = (equity_before + 4000.0) / equity_before
+    assert desk.cash == pytest.approx(1000.0 - 206.74 + 4000.0)
+    assert desk.mark_equity(quotes) == pytest.approx(4886.0)
+    assert desk.contributed == 5000
+    assert desk.deposited == 4000
+    assert desk.long_realized == pytest.approx(-206.74)
+    assert desk.probation is True
+    assert desk.mode == "probation"
+    assert len(desk.closed) == 22
+    assert desk.risk_paused is False
+    assert desk.brake_baseline == pytest.approx(821.05 * factor, abs=0.01)
+    assert desk.pause_level == pytest.approx(desk.brake_baseline * 0.85, abs=0.01)
+    before_gap = (equity_before - 821.05) / 821.05
+    after_gap = (desk.mark_equity(quotes) - desk.brake_baseline) / desk.brake_baseline
+    assert after_gap == pytest.approx(before_gap, abs=1e-6)
+    page = desk.status(quotes)
+    assert page["stake_line"] == "Stake $5,000 (incl. $4,000 top-up on Dec 13)"
+    assert page["stake_line"] == stake_text(5000, page["deposits"])
+    assert page["return_pct"] == pytest.approx((4886.0 - 5000.0) / 5000.0 * 100.0, abs=0.01)
+    assert page["win_rate_pct"] == 0.0
+    assert page["closed_trades"] == 22
+    assert page["equity"] == pytest.approx(
+        page["initial"] + page["deposited"] + page["realized_pnl"] + page["open_pnl"],
+        abs=0.01,
+    )
+
+    restarted = HyperliquidDesk(lambda: store)
+    restarted.load()
+    assert restarted.cash == pytest.approx(desk.cash)
+    assert restarted.deposited == 4000
+    assert restarted.brake_baseline == pytest.approx(desk.brake_baseline)
+    assert restarted.long_realized == pytest.approx(-206.74)
+    assert restarted.probation is True
+    assert len(restarted.closed) == 22
+
+
+def test_sizing_on_the_topped_up_desk_stays_inside_the_risk_rules():
+    equity = 4886.0
+    probation = position_notional(equity, 0.03, risk_fraction=0.0075)
+    normal_revert = position_notional(equity, 0.03)
+    normal_trend = position_notional(equity, 0.04)
+    assert probation == pytest.approx(1221.5)
+    assert normal_revert == pytest.approx(2443.0)
+    assert normal_trend == pytest.approx(1832.25)
+    assert probation * 0.03 == pytest.approx(0.0075 * equity)
+    assert normal_revert * 0.03 == pytest.approx(0.015 * equity)
+    assert normal_trend * 0.04 == pytest.approx(0.015 * equity)
+    assert position_notional(equity, 0.001) == MAX_LEVERAGE * equity
+    assert position_notional(equity, 0.001, scale=0.5) == 0.5 * MAX_LEVERAGE * equity
+    assert probation <= MAX_LEVERAGE * equity
+
+
+def test_headline_equity_counts_trades_and_treats_the_deposit_as_capital():
+    store = StateStore.local()
+    trades = [
+        ("ensemble|btc|close", "2026-12-06T00:00:00Z", "ensemble_trend", "BTCUSDT", "close", 1.11),
+        ("meme|pepe|close", "2026-12-07T01:00:00Z", "meme_sniper", "PEPE", "close", 2.22),
+        ("swing|sol|reduce", "2026-12-08T00:00:00Z", "swing", "SOLUSDT", "reduce", -0.33),
+        ("hyperliquid|btc|close", "2026-12-09T00:00:00Z", "hyperliquid", "BTC", "close", -10.0),
+    ]
+    store.append_trade_events(
+        [
+            {
+                "event_key": key,
+                "recorded_at": stamp,
+                "bot": bot,
+                "symbol": symbol,
+                "side": "long",
+                "action": action,
+                "amount": 1.0,
+                "price": 100.0,
+                "notional_usd": 100.0,
+                "realized_pnl": pnl,
+                "reason": "test",
+                "backfilled": False,
+            }
+            for key, stamp, bot, symbol, action, pnl in trades
+        ]
+    )
+    from core.risk import RiskManager
+
+    orchestrator = Orchestrator(load_global_config("config/global.yaml"))
+    orchestrator.store = store
+    orchestrator.risk = RiskManager(initial_equity=10_000)
+    orchestrator.risk.peak_equity = 10957.0
+    orchestrator.guard.peak = 10957.0
+    orchestrator.guard.equity = 10526.82
+    desk = orchestrator.hyperliquid
+    desk.long_realized = -10.0
+    desk.cash = 1000.0 - 10.0
+    status = orchestrator.get_status()
+    page = orchestrator.get_performance()
+    logged = sum(
+        float(event["realized_pnl"])
+        for event in store.trade_events()
+        if event.get("action") in ("close", "reduce") and event.get("realized_pnl") is not None
+    )
+    history = 10_000 + logged
+    assert desk.deposited == 4000
+    assert desk.contributed == 5000
+    assert status["hyperliquid"]["stake_line"] == "Stake $5,000 (incl. $4,000 top-up on Dec 13)"
+    assert status["hyperliquid"]["realized_pnl"] == pytest.approx(-10.0)
+    # Trade history plus the deposit, with the deposit kept out of profit.
+    assert status["equity"] == pytest.approx(history, abs=0.005)
+    assert status["equity"] + desk.deposited == pytest.approx(history + 4000, abs=0.005)
+    assert status["equity"] == pytest.approx(page["portfolio"]["equity"], abs=0.005)
+    assert orchestrator.guard.peak == pytest.approx(10957.0)
+    assert orchestrator.risk.peak_equity == pytest.approx(10957.0)
+    drawdown = (10957.0 - history) / 10957.0 * 100.0
+    assert status["drawdown_pct"] == pytest.approx(drawdown, abs=0.01)
+    assert status["drawdown_pct"] > 0

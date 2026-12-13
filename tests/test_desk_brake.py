@@ -2,14 +2,17 @@
 
 from datetime import datetime, timezone
 
-from core.hyperliquid_desk import HyperliquidDesk
+from core.hyperliquid_desk import STAKE_TOP_UPS, HyperliquidDesk
 from core.hyperliquid_research import maybe_run
 from core.portfolio_guard import PortfolioGuard
 from core.state_store import StateStore
 
 
 def _desk(store=None, guard=None):
-    return HyperliquidDesk(lambda: store if store is not None else StateStore.local(), guard or PortfolioGuard())
+    desk = HyperliquidDesk(lambda: store if store is not None else StateStore.local(), guard or PortfolioGuard())
+    # These cases set cash by hand. The stake top-up is already booked.
+    desk.deposits = [dict(row) for row in STAKE_TOP_UPS]
+    return desk
 
 
 def test_probation_cannot_lift_a_drawdown_pause():

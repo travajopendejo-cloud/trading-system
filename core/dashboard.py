@@ -437,7 +437,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const researchLine = research.ran_at
             ? ' Last research ' + research.ran_at + '. Mode: ' + (desk.mode || research.mode || 'active') + '.'
             : ' Research has not run yet.';
-          deskEl.textContent = 'Paper forward test. Equity $' + Number(desk.equity || 0).toFixed(2)
+          const stake = desk.stake_line ? desk.stake_line + '. ' : '';
+          const onStake = desk.return_pct == null ? '' : ' Return ' + Number(desk.return_pct).toFixed(2) + '% of the stake.';
+          deskEl.textContent = 'Paper forward test. ' + stake
+            + 'Equity $' + Number(desk.equity || 0).toFixed(2)
             + ' including open trades.'
             + ' Realized P&L $' + Number(desk.realized_pnl || 0).toFixed(2)
             + '. Open P&L $' + Number(desk.open_pnl || 0).toFixed(2)
@@ -447,6 +450,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             + '. Fees paid $' + Number(desk.fees_paid || 0).toFixed(2)
             + '. Funding paid $' + Number(desk.funding_paid || 0).toFixed(2)
             + '. ' + (positions || 'No open positions.')
+            + onStake
             + researchLine;
         }
         const rejectEl = document.getElementById('sniper-reject-body');
