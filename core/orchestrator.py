@@ -110,6 +110,15 @@ def bot_class(name: str):
     return None
 
 
+# One hung download must not freeze the paper loop for hours. Each step gives up
+# on its own, and the stop check still runs after a timeout.
+STEP_TIMEOUT = 75
+LOOP_IDLE_SEC = 60
+# A healthy pass writes a heartbeat about once a minute. Older than this means
+# the loop is stuck or dead, and a /health ping should wake it.
+LOOP_STALE_SEC = 120
+
+
 class Orchestrator:
     def __init__(self, global_cfg: GlobalConfig) -> None:
         self.cfg = global_cfg
@@ -146,6 +155,7 @@ class Orchestrator:
         self.copy_pots = CopyPots(lambda: self.store)
         self.copy_pot = self.copy_pots.get("stocks") or self.copy_pots.pots[0]
         self._hyperliquid_task: asyncio.Task | None = None
+        self._loop_wake: asyncio.Event | None = None
 
     async def start(self) -> None:
         logger.info("orchestrator_starting")
@@ -256,6 +266,7 @@ class Orchestrator:
             get_copy_test=self.get_copy_test,
             get_research=self.get_research,
             touch_heartbeat=self.touch_heartbeat,
+            nudge_loop=self.nudge_trading_loop,
         )
         # Load the desk before the dashboard can persist a fresh book over it.
         self.hyperliquid.load()
@@ -294,46 +305,109 @@ class Orchestrator:
             await self.exchange.close()
         logger.info("orchestrator_stopped")
 
+    async def _step(self, func, *args, label: str) -> None:
+        """Run one paper step off the event loop. A hang is abandoned, not waited out."""
+        try:
+            await asyncio.wait_for(asyncio.to_thread(func, *args), timeout=STEP_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning("trading_step_timeout", step=label)
+        except Exception as exc:
+            logger.warning("trading_step_failed", step=label, error=str(exc))
+
+    async def _trading_pass(self) -> None:
+        """One catch-up of prices, stops, and the paper pots. A failed step does not skip the rest."""
+        await self._step(self.hyperliquid.refresh_from_public, label="hyperliquid")
+        await self._step(maybe_run_research, self.hyperliquid, label="research")
+        # Stop and profit-lock checks. These still run when an earlier download timed out.
+        await self._step(self._protect_trend_profits, label="stops")
+        await self._step(self._tick_benchmark, None, label="benchmark")
+        await self._step(self.stocks.tick, label="stocks")
+        await self._step(self.insider.poll, label="insider_poll")
+        await self._step(self.insider.tick, label="insider")
+        await self._step(self._tick_peter, True, label="peter")
+        await self._step(self.copy_pots.tick, label="copy_pots")
+
     async def _run_hyperliquid(self) -> None:
-        """Public-price paper loop. A failed request does not stop the other bots."""
+        """Public-price paper loop. It records its own pulse, so a page load is not required."""
+        self._loop_wake = asyncio.Event()
         while True:
             try:
-                await asyncio.to_thread(self.hyperliquid.refresh_from_public)
+                await self._trading_pass()
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                logger.warning("hyperliquid_desk_failed", error=str(exc))
+                logger.warning("trading_loop_failed", error=str(exc))
             try:
-                await asyncio.to_thread(maybe_run_research, self.hyperliquid)
+                self.touch_heartbeat()
             except Exception as exc:
-                logger.warning("hyperliquid_research_failed", error=str(exc))
+                logger.warning("heartbeat_failed", error=str(exc))
+            wake = self._loop_wake
+            if wake is None:
+                await asyncio.sleep(LOOP_IDLE_SEC)
+                continue
+            wake.clear()
             try:
-                await asyncio.to_thread(self._protect_trend_profits)
-            except Exception as exc:
-                logger.warning("profit_lock_failed", error=str(exc))
-            try:
-                await asyncio.to_thread(self._tick_benchmark, None)
-            except Exception as exc:
-                logger.warning("benchmark_failed", error=str(exc))
-            try:
-                await asyncio.to_thread(self.stocks.tick)
-            except Exception as exc:
-                logger.warning("stock_pot_failed", error=str(exc))
-            try:
-                await asyncio.to_thread(self.insider.poll)
-            except Exception as exc:
-                logger.warning("insider_poll_failed", error=str(exc))
-            try:
-                await asyncio.to_thread(self.insider.tick)
-            except Exception as exc:
-                logger.warning("insider_tick_failed", error=str(exc))
-            try:
-                await asyncio.to_thread(self._tick_peter, True)
-            except Exception as exc:
-                logger.warning("peter_calls_failed", error=str(exc))
-            try:
-                await asyncio.to_thread(self.copy_pots.tick)
-            except Exception as exc:
-                logger.warning("copy_pot_failed", error=str(exc))
-            await asyncio.sleep(60)
+                await asyncio.wait_for(wake.wait(), timeout=LOOP_IDLE_SEC)
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                raise
+
+    def _ensure_hyperliquid_task(self) -> bool:
+        """Start the paper loop again when the task has exited. Safe to call from any thread."""
+        task = getattr(self, "_hyperliquid_task", None)
+        if task is not None and not task.done():
+            return False
+        loop = getattr(self, "_loop", None)
+        if loop is None or not loop.is_running():
+            return False
+
+        def _start() -> None:
+            current = getattr(self, "_hyperliquid_task", None)
+            if current is not None and not current.done():
+                return
+            self._hyperliquid_task = loop.create_task(self._run_hyperliquid())
+            logger.warning("trading_loop_restarted")
+
+        try:
+            on_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            _start()
+        else:
+            loop.call_soon_threadsafe(_start)
+        return True
+
+    def heartbeat_age_sec(self) -> float | None:
+        stamp = None
+        try:
+            stamp = self.store.last_heartbeat() if self.store is not None else None
+        except Exception:
+            return None
+        if not stamp:
+            return None
+        from datetime import datetime, timezone
+
+        try:
+            moment = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - moment.astimezone(timezone.utc)).total_seconds()
+
+    def nudge_trading_loop(self) -> None:
+        """From /health: restart a dead loop, or wake a stale one so stops catch up."""
+        self._ensure_hyperliquid_task()
+        age = self.heartbeat_age_sec()
+        if age is not None and age <= LOOP_STALE_SEC:
+            return
+        wake = getattr(self, "_loop_wake", None)
+        loop = getattr(self, "_loop", None)
+        if wake is None or loop is None or not loop.is_running():
+            return
+        loop.call_soon_threadsafe(wake.set)
 
     def _refresh_marks(self) -> None:
         """One shared price pull for the desk, the trend bot, and the swing bot."""
@@ -1487,6 +1561,7 @@ class Orchestrator:
     async def _monitor_loop(self) -> None:
         while True:
             try:
+                self._ensure_hyperliquid_task()
                 if self.risk:
                     self.metrics.set_equity(self.risk.equity, scope="total")
                     self.metrics.set_drawdown(self.risk.current_drawdown_pct, scope="total")
