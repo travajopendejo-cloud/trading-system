@@ -29,6 +29,10 @@ OPEN = time(9, 30)
 FETCH_UNTIL = time(16, 30)
 MAX_FETCHES = 3
 FETCH_GAP = timedelta(hours=3)
+# A partial or pre-open Yahoo reply must not burn the day. Retry the missing
+# names soon, instead of waiting three hours for the next of three fetches.
+INCOMPLETE_CAP = 8
+INCOMPLETE_GAP = timedelta(minutes=2)
 
 # NYSE full closures. A Congress sleeve can be a later change; this list is only
 # so a buy does not land on a day the exchange is shut.
@@ -225,16 +229,20 @@ class StockPot:
             return None
         return month
 
+    def _session_quote(self, symbol: str, now: datetime) -> dict | None:
+        row = (self.cache.get("quotes") or {}).get(symbol)
+        if not row or not quote_is_for_session(int(row.get("as_of") or 0), now):
+            return None
+        return row
+
     def _fresh(self, now: datetime) -> dict[str, dict] | None:
         """Quotes for every ticker from today's session, or None when any is missing."""
         quotes = {}
-        cached = self.cache.get("quotes") or {}
         for ticker in self.tickers:
-            symbol = ticker["symbol"]
-            row = cached.get(symbol)
-            if not row or not quote_is_for_session(int(row.get("as_of") or 0), now):
+            row = self._session_quote(ticker["symbol"], now)
+            if row is None:
                 return None
-            quotes[symbol] = row
+            quotes[ticker["symbol"]] = row
         return quotes
 
     def _maybe_fetch(self, now: datetime) -> None:
@@ -246,21 +254,33 @@ class StockPot:
         day = local.date().isoformat()
         if self.cache.get("day") != day:
             self.cache = {"day": day, "fetches": 0, "quotes": {}}
-        if int(self.cache.get("fetches") or 0) >= MAX_FETCHES:
-            return
+        symbols = [ticker["symbol"] for ticker in self.tickers]
+        missing = [symbol for symbol in symbols if self._session_quote(symbol, now) is None]
+        # Once every name has today's open, later refreshes stay on the slow cap.
+        # Until then, keep asking. One incomplete reply used to consume a fetch
+        # and then wait three hours, so the session buy never ran.
+        if missing:
+            if int(self.cache.get("fetches") or 0) >= INCOMPLETE_CAP:
+                return
+            gap = INCOMPLETE_GAP
+            requested = missing
+        else:
+            if int(self.cache.get("fetches") or 0) >= MAX_FETCHES:
+                return
+            gap = FETCH_GAP
+            requested = symbols
         fetched_at = self.cache.get("fetched_at")
         if fetched_at:
             try:
                 previous = datetime.fromisoformat(str(fetched_at))
                 if previous.tzinfo is None:
                     previous = previous.replace(tzinfo=timezone.utc)
-                if now.astimezone(timezone.utc) - previous.astimezone(timezone.utc) < FETCH_GAP:
+                if now.astimezone(timezone.utc) - previous.astimezone(timezone.utc) < gap:
                     return
             except ValueError:
                 pass
-        symbols = [ticker["symbol"] for ticker in self.tickers]
         try:
-            found = self.fetch(symbols) or {}
+            found = self.fetch(requested) or {}
         except Exception:
             found = {}
         self.cache["fetches"] = int(self.cache.get("fetches") or 0) + 1
@@ -363,7 +383,13 @@ class StockPot:
         if len(months) >= self.planned:
             nxt = "All 12 buys are done."
         elif not months:
-            nxt = "The first buy waits for the next US regular session. A weekend quote is not used, so that is Monday's open at the earliest."
+            local = in_new_york(moment)
+            if session_open(moment):
+                nxt = "The first buy is due this US session, once every ticker has a price from today's open."
+            elif is_trading_day(local.date()) and local.time() < OPEN:
+                nxt = "The first buy waits for today's US open at 9:30 Eastern."
+            else:
+                nxt = "The first buy waits for the next US regular session. A weekend quote is not used, so that is Monday's open at the earliest."
         else:
             last = max(months)
             year, month_num = int(last[:4]), int(last[5:7])

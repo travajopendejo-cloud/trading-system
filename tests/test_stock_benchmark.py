@@ -1,6 +1,6 @@
 """The paper stock pot is a yardstick. It must not touch the crypto account."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -21,6 +21,9 @@ MONDAY_OPEN = datetime(2026, 12, 7, 14, 35, tzinfo=timezone.utc)  # 9:35 Eastern
 SUNDAY = datetime(2026, 12, 6, 15, 0, tzinfo=timezone.utc)
 FRIDAY_CLOSE = int(datetime(2026, 12, 4, 21, 0, tzinfo=timezone.utc).timestamp())
 MONDAY_PRINT = int(datetime(2026, 12, 7, 14, 35, tzinfo=timezone.utc).timestamp())
+# Thursday 17 Dec 2026, 9:35 Eastern. The pot missed this open.
+THURSDAY_OPEN = datetime(2026, 12, 17, 14, 35, tzinfo=timezone.utc)
+THURSDAY_PRINT = int(THURSDAY_OPEN.timestamp())
 
 
 def _quotes(as_of, price=100.0):
@@ -95,6 +98,61 @@ def test_no_buy_on_a_weekend_or_a_stale_friday_print():
     assert page["buys_done"] == 0
     assert "Monday" in page["next_buy"]
     assert "delayed" in page["delayed"].lower() or "may be delayed" in page["delayed"]
+
+
+def test_a_weekday_open_buys_when_every_price_is_from_that_session():
+    store = StateStore.local()
+    pot = _pot(store, _quotes(THURSDAY_PRINT, 80))
+    made = pot.tick(THURSDAY_OPEN)
+    assert made["month"] == "2026-12"
+    assert made["symbols"] == ["NBIS", "CRWV", "NVDA", "AMD", "GOOGL", "UBER"]
+    assert pot.status(THURSDAY_OPEN)["buys_done"] == 1
+    assert pot.tick(THURSDAY_OPEN + timedelta(minutes=5)) is None
+    assert len(pot.rows) == 6
+
+
+def test_a_partial_open_quote_is_retried_and_then_the_buy_runs():
+    store = StateStore.local()
+    calls = {"n": 0}
+
+    def fetch(symbols):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # The live book looked like this: a few names priced, the rest missing,
+            # so the all-or-nothing check never passed and the next try waited hours.
+            return {symbols[0]: {"symbol": symbols[0], "price": 100.0, "as_of": THURSDAY_PRINT}}
+        return _quotes(THURSDAY_PRINT, 80)(symbols)
+
+    pot = _pot(store, fetch)
+    assert pot.tick(THURSDAY_OPEN) is None
+    assert pot.rows == []
+    assert "today's open" in pot.status(THURSDAY_OPEN)["next_buy"]
+    assert "Monday" not in pot.status(THURSDAY_OPEN)["next_buy"]
+    # Inside the short retry gap nothing is downloaded again.
+    assert pot.tick(THURSDAY_OPEN + timedelta(seconds=30)) is None
+    assert calls["n"] == 1
+    made = pot.tick(THURSDAY_OPEN + timedelta(minutes=2))
+    assert made["symbols"] == ["NBIS", "CRWV", "NVDA", "AMD", "GOOGL", "UBER"]
+    assert calls["n"] == 2
+    assert len(pot.rows) == 6
+
+
+def test_a_previous_close_at_the_bell_does_not_count_as_the_open():
+    store = StateStore.local()
+    calls = {"n": 0}
+
+    def fetch(symbols):
+        calls["n"] += 1
+        as_of = FRIDAY_CLOSE if calls["n"] == 1 else THURSDAY_PRINT
+        return _quotes(as_of, 90)(symbols)
+
+    pot = _pot(store, fetch)
+    assert pot.tick(THURSDAY_OPEN) is None
+    assert pot.rows == []
+    made = pot.tick(THURSDAY_OPEN + timedelta(minutes=2))
+    assert made["month"] == "2026-12"
+    assert len(pot.rows) == 6
+    assert calls["n"] == 2
 
 
 def test_later_month_buys_once_and_a_restart_does_not_repeat_it():
