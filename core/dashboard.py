@@ -737,6 +737,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     get_copy_test: Callable[[], dict[str, Any]] = lambda: {"summary": [], "trades": []}
     get_research: Callable[[], dict[str, Any]] = lambda: {"ran": False, "rows": []}
     touch_heartbeat: Callable[[], None] | None = None
+    nudge_loop: Callable[[], None] | None = None
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -864,7 +865,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_error(404)
         elif path == "/health":
             # A monitor should not build the status page. One tiny JSON body, no trade log.
-            # GET records a heartbeat. HEAD only answers, so a ping stays cheap.
+            # HEAD and GET both wake a dead or stale paper loop. The loop itself writes
+            # the heartbeat each pass. GET still records one too, so an old monitor keeps working.
+            nudge = getattr(type(self), "nudge_loop", None)
+            if nudge is not None:
+                try:
+                    nudge()
+                except Exception:
+                    logger.warning("health_nudge_failed")
             if not getattr(self, "_head_only", False):
                 heartbeat = getattr(type(self), "touch_heartbeat", None)
                 try:
@@ -912,6 +920,7 @@ class DashboardServer:
         get_copy_test: Callable[[], dict[str, Any]] | None = None,
         get_research: Callable[[], dict[str, Any]] | None = None,
         touch_heartbeat: Callable[[], None] | None = None,
+        nudge_loop: Callable[[], None] | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -924,6 +933,7 @@ class DashboardServer:
         self._get_copy_test = get_copy_test or (lambda: {"summary": [], "trades": []})
         self._get_research = get_research or (lambda: {"ran": False, "rows": []})
         self._touch_heartbeat = touch_heartbeat
+        self._nudge_loop = nudge_loop
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -938,6 +948,7 @@ class DashboardServer:
         handler.get_copy_test = self._get_copy_test  # type: ignore
         handler.get_research = self._get_research  # type: ignore
         handler.touch_heartbeat = self._touch_heartbeat  # type: ignore
+        handler.nudge_loop = self._nudge_loop  # type: ignore
 
         self._server = HTTPServer((self.host, self.port), handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)

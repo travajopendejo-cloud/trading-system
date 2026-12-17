@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import time
 import urllib.request
 
 from bots.ensemble_trend_bot import EnsembleTrendBot
+from core.config import load_global_config
 from core.daily_schedule import dates_to_catch_up
 from core.dashboard import DashboardServer
+from core.orchestrator import Orchestrator
 from core.state_store import StateStore
 from meme_sniper.core.risk import Position, SniperRiskManager
 
@@ -65,6 +69,117 @@ def test_health_answers_without_running_a_decision(tmp_path):
         assert calls["beat"] == 1
     finally:
         server.stop()
+
+
+def test_health_wakes_the_loop_without_building_status():
+    calls = {"status": 0, "nudge": 0, "beat": 0}
+
+    def status():
+        calls["status"] += 1
+        return {"storage_mode": "local"}
+
+    def beat():
+        calls["beat"] += 1
+
+    def nudge():
+        calls["nudge"] += 1
+
+    server = DashboardServer(
+        host="127.0.0.1",
+        port=18792,
+        get_status=status,
+        touch_heartbeat=beat,
+        nudge_loop=nudge,
+    )
+    server.start()
+    try:
+        ready = False
+        for _ in range(20):
+            try:
+                request = urllib.request.Request("http://127.0.0.1:18792/health", method="HEAD")
+                with urllib.request.urlopen(request, timeout=1) as response:
+                    ready = response.status == 200
+                break
+            except Exception:
+                time.sleep(0.05)
+        assert ready
+        with urllib.request.urlopen("http://127.0.0.1:18792/health", timeout=1) as response:
+            body = json.loads(response.read().decode())
+        assert body["ok"] is True
+        assert calls["status"] == 0
+        assert calls["nudge"] == 2
+        assert calls["beat"] == 1
+    finally:
+        server.stop()
+
+
+def test_a_hung_download_does_not_skip_the_stop_check(monkeypatch):
+    monkeypatch.setattr("core.orchestrator.STEP_TIMEOUT", 0.15)
+    orch = Orchestrator(load_global_config("config/global.yaml"))
+    order = []
+
+    def hung():
+        time.sleep(1.0)
+
+    def stops():
+        order.append("stops")
+
+    async def run():
+        started = time.monotonic()
+        await orch._step(hung, label="download")
+        await orch._step(stops, label="stops")
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(run())
+    assert elapsed < 0.8
+    assert order == ["stops"]
+
+
+def test_a_dead_loop_restarts_and_a_stale_health_ping_catches_up(monkeypatch):
+    monkeypatch.setattr("core.orchestrator.LOOP_IDLE_SEC", 30)
+    orch = Orchestrator(load_global_config("config/global.yaml"))
+    passes = {"n": 0}
+
+    async def fake_pass():
+        passes["n"] += 1
+
+    orch._trading_pass = fake_pass
+
+    async def run():
+        orch._loop = asyncio.get_running_loop()
+        assert orch._ensure_hyperliquid_task() is True
+        for _ in range(50):
+            if passes["n"] >= 1 and orch.store.last_heartbeat():
+                break
+            await asyncio.sleep(0.02)
+        assert passes["n"] == 1
+        assert orch.store.last_heartbeat()
+        task = orch._hyperliquid_task
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert task.done()
+        assert orch._ensure_hyperliquid_task() is True
+        for _ in range(50):
+            if passes["n"] >= 2:
+                break
+            await asyncio.sleep(0.02)
+        assert passes["n"] == 2
+        # The restarted pass has to reach its idle wait before a stale ping can wake it.
+        await asyncio.sleep(0.05)
+        orch.store._heartbeat = "2020-01-01T00:00:00Z"
+        orch.nudge_trading_loop()
+        for _ in range(50):
+            if passes["n"] >= 3:
+                break
+            await asyncio.sleep(0.02)
+        assert passes["n"] == 3
+        current = orch._hyperliquid_task
+        current.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await current
+
+    asyncio.run(run())
 
 
 def test_sqlite_round_trip_keeps_trades_positions_equity_and_pnl(tmp_path):
