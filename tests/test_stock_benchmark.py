@@ -155,6 +155,61 @@ def test_a_previous_close_at_the_bell_does_not_count_as_the_open():
     assert calls["n"] == 2
 
 
+def test_names_missing_for_half_an_hour_still_get_bought():
+    """Eight tries used to stop the book about sixteen minutes after the open."""
+    store = StateStore.local()
+    calls = {"n": 0}
+    ready = {"ok": False}
+    friday_open = datetime(2026, 12, 18, 14, 35, tzinfo=timezone.utc)  # 9:35 Eastern
+    friday_print = int(friday_open.timestamp())
+
+    def fetch(symbols):
+        calls["n"] += 1
+        rows = _quotes(friday_print, 70)(symbols)
+        if not ready["ok"]:
+            return {symbol: row for symbol, row in rows.items() if symbol not in ("AMD", "UBER")}
+        return rows
+
+    pot = _pot(store, fetch)
+    for minutes in range(0, 32, 2):
+        assert pot.tick(friday_open + timedelta(minutes=minutes)) is None
+    assert pot.rows == []
+    assert calls["n"] > 8
+    page = pot.status(friday_open + timedelta(minutes=30))
+    assert page["buys_done"] == 0
+    amd = next(row for row in page["holdings"] if row["symbol"] == "AMD")
+    uber = next(row for row in page["holdings"] if row["symbol"] == "UBER")
+    assert amd["price"] is None and amd["stale"] is True
+    assert uber["price"] is None and uber["stale"] is True
+    ready["ok"] = True
+    made = pot.tick(friday_open + timedelta(minutes=34))
+    assert made["month"] == "2026-12"
+    assert made["symbols"] == ["NBIS", "CRWV", "NVDA", "AMD", "GOOGL", "UBER"]
+    each = round(10_000 / 12 / 6, 2)
+    assert [row["spent"] for row in pot.rows] == [each] * 6
+    assert pot.status(friday_open + timedelta(minutes=34))["buys_done"] == 1
+
+
+def test_a_daily_bar_and_a_millisecond_stamp_still_count():
+    friday_open = datetime(2026, 12, 18, 14, 35, tzinfo=timezone.utc)
+    bar_time = int(friday_open.timestamp())
+    payload = {
+        "chart": {
+            "result": [
+                {
+                    "timestamp": [bar_time],
+                    "indicators": {"quote": [{"close": [210.5]}]},
+                    "meta": {},
+                }
+            ]
+        }
+    }
+    row = parse_yahoo_chart(payload, "amd")
+    assert row["symbol"] == "AMD"
+    assert row["price"] == pytest.approx(210.5)
+    assert quote_is_for_session(row["as_of"] * 1000, friday_open) is True
+
+
 def test_later_month_buys_once_and_a_restart_does_not_repeat_it():
     store = StateStore.local()
     pot = _pot(store, _quotes(MONDAY_PRINT, 50))
