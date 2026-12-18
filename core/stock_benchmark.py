@@ -2,7 +2,8 @@
 
 Twelve buys, each split evenly across the configured tickers. It never sells,
 and it never changes the crypto account. Prices come from Yahoo's public daily
-chart, at most three times on a US trading day.
+chart. Missing names are retried until 16:30 Eastern. A full book is
+refreshed at most three times.
 """
 
 from __future__ import annotations
@@ -29,9 +30,9 @@ OPEN = time(9, 30)
 FETCH_UNTIL = time(16, 30)
 MAX_FETCHES = 3
 FETCH_GAP = timedelta(hours=3)
-# A partial or pre-open Yahoo reply must not burn the day. Retry the missing
-# names soon, instead of waiting three hours for the next of three fetches.
-INCOMPLETE_CAP = 8
+# Missing names are retried for the whole session. A small attempt cap used to
+# stop about sixteen minutes after the open, so a name that showed up later
+# never got bought.
 INCOMPLETE_GAP = timedelta(minutes=2)
 
 # NYSE full closures. A Congress sleeve can be a later change; this list is only
@@ -109,50 +110,101 @@ def session_open(moment: datetime) -> bool:
     return is_trading_day(local.date()) and local.time() >= OPEN
 
 
+def unix_seconds(value: Any) -> int:
+    """Yahoo usually sends seconds. A millisecond stamp must not be thrown away."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if number > 10**12:
+        number = number / 1000.0
+    if number <= 0:
+        return 0
+    return int(number)
+
+
 def quote_is_for_session(as_of: int, now: datetime) -> bool:
     """A Friday close is not Monday's open. The print has to be from today's session."""
     local_now = in_new_york(now)
     if not session_open(now):
         return False
-    stamped = datetime.fromtimestamp(int(as_of), timezone.utc).astimezone(EASTERN)
+    seconds = unix_seconds(as_of)
+    if seconds <= 0:
+        return False
+    try:
+        stamped = datetime.fromtimestamp(seconds, timezone.utc).astimezone(EASTERN)
+    except (OverflowError, OSError, ValueError):
+        return False
     if stamped.date() != local_now.date() or not is_trading_day(stamped.date()):
         return False
     return stamped.time() >= OPEN
+
+
+def _last_daily_close(chart: dict) -> tuple[float, int]:
+    """The newest daily bar, when the meta block has no usable price."""
+    timestamps = chart.get("timestamp") or []
+    quotes = ((chart.get("indicators") or {}).get("quote") or [{}])
+    closes = quotes[0].get("close") if quotes and isinstance(quotes[0], dict) else None
+    if not isinstance(timestamps, list) or not isinstance(closes, list):
+        return 0.0, 0
+    for raw_time, raw_close in zip(reversed(timestamps), reversed(closes)):
+        price = 0.0
+        try:
+            price = float(raw_close or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        as_of = unix_seconds(raw_time)
+        if price > 0 and as_of > 0:
+            return price, as_of
+    return 0.0, 0
 
 
 def parse_yahoo_chart(payload: Any, symbol: str) -> dict | None:
     result = ((payload or {}).get("chart") or {}).get("result") or []
     if not result or not isinstance(result[0], dict):
         return None
-    meta = result[0].get("meta") or {}
+    chart = result[0]
+    meta = chart.get("meta") or {}
     try:
         price = float(meta.get("regularMarketPrice") or 0)
-        as_of = int(meta.get("regularMarketTime") or 0)
     except (TypeError, ValueError):
-        return None
+        price = 0.0
+    as_of = unix_seconds(meta.get("regularMarketTime"))
+    if price <= 0 or as_of <= 0:
+        bar_price, bar_time = _last_daily_close(chart)
+        price = price if price > 0 else bar_price
+        as_of = as_of if as_of > 0 else bar_time
     if price <= 0 or as_of <= 0:
         return None
     return {"symbol": symbol.upper(), "price": price, "as_of": as_of}
 
 
-def fetch_yahoo(symbols: list[str]) -> dict[str, dict]:
-    """One small daily chart per ticker. Bytes are counted on the Yahoo host."""
+def _fetch_one_chart(symbol: str) -> dict | None:
     import json
     import urllib.request
 
+    request = urllib.request.Request(
+        YAHOO.format(symbol=symbol),
+        headers={"User-Agent": "trading-system", "Accept": "application/json"},
+    )
+    payload = json.loads(read_http(request, 8).decode() or "null")
+    return parse_yahoo_chart(payload, symbol)
+
+
+def fetch_yahoo(symbols: list[str]) -> dict[str, dict]:
+    """One small daily chart per ticker. A failed name is tried once more."""
     found = {}
     for symbol in symbols:
-        request = urllib.request.Request(
-            YAHOO.format(symbol=symbol),
-            headers={"User-Agent": "trading-system", "Accept": "application/json"},
-        )
-        try:
-            payload = json.loads(read_http(request, 12).decode() or "null")
-        except Exception:
-            continue
-        row = parse_yahoo_chart(payload, symbol)
+        row = None
+        for _attempt in (1, 2):
+            try:
+                row = _fetch_one_chart(symbol)
+            except Exception:
+                row = None
+            if row:
+                break
         if row:
-            found[symbol] = row
+            found[symbol.upper()] = row
     return found
 
 
@@ -257,11 +309,9 @@ class StockPot:
         symbols = [ticker["symbol"] for ticker in self.tickers]
         missing = [symbol for symbol in symbols if self._session_quote(symbol, now) is None]
         # Once every name has today's open, later refreshes stay on the slow cap.
-        # Until then, keep asking. One incomplete reply used to consume a fetch
-        # and then wait three hours, so the session buy never ran.
+        # Until then, keep asking through 16:30 Eastern. There is no attempt cap:
+        # eight tries used to stop the book about sixteen minutes after the open.
         if missing:
-            if int(self.cache.get("fetches") or 0) >= INCOMPLETE_CAP:
-                return
             gap = INCOMPLETE_GAP
             requested = missing
         else:
@@ -288,7 +338,10 @@ class StockPot:
         quotes = dict(self.cache.get("quotes") or {})
         for symbol, row in found.items():
             if isinstance(row, dict) and row.get("price"):
-                quotes[str(symbol).upper()] = {"price": float(row["price"]), "as_of": int(row.get("as_of") or 0)}
+                quotes[str(symbol).upper()] = {
+                    "price": float(row["price"]),
+                    "as_of": unix_seconds(row.get("as_of")),
+                }
         self.cache["quotes"] = quotes
         self._save()
 
