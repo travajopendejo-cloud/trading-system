@@ -18,6 +18,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _aborted_transaction(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "transaction is aborted" in text or type(exc).__name__ == "InFailedSqlTransaction"
+
+
 def _optional_float(value: Any) -> float | None:
     if value is None or value == "":
         return None
@@ -28,10 +33,18 @@ def _optional_float(value: Any) -> float | None:
 
 
 class StateStore:
-    def __init__(self, mode: str, connection: Any | None = None) -> None:
+    def __init__(
+        self,
+        mode: str,
+        connection: Any | None = None,
+        database_url: str | None = None,
+        connect: Any | None = None,
+    ) -> None:
         self.mode = mode
         self.enabled = connection is not None
         self._conn = connection
+        self._database_url = database_url
+        self._connect = connect
         self._lock = threading.Lock()
         self._memory: dict[str, Any] = {}
         self._heartbeat: str | None = None
@@ -63,8 +76,14 @@ class StateStore:
         if url.startswith("postgres://") or url.startswith("postgresql://"):
             import psycopg
 
-            conn = psycopg.connect(url.replace("postgres://", "postgresql://", 1))
-            return cls("postgres", conn)
+            normalized = url.replace("postgres://", "postgresql://", 1)
+            conn = psycopg.connect(normalized)
+            return cls(
+                "postgres",
+                conn,
+                database_url=normalized,
+                connect=lambda: psycopg.connect(normalized),
+            )
         raise ValueError("DATABASE_URL must start with postgresql:// or sqlite:///")
 
     def close(self) -> None:
@@ -142,11 +161,13 @@ class StateStore:
                 recorded_at TEXT NOT NULL
             )
             """
-        with self._lock:
+        def work() -> None:
             for statement in statements:
                 self._exec(statement)
             self._commit()
             self._add_trade_columns()
+
+        self._with_db(work)
 
     def touch_heartbeat(self) -> str:
         stamp = _now()
@@ -168,7 +189,7 @@ class StateStore:
             self._memory[name] = payload
             return
         body = json.dumps(payload)
-        with self._lock:
+        def work() -> None:
             if self.mode == "sqlite":
                 self._exec(
                     "INSERT OR REPLACE INTO app_blob (name, body, updated_at) VALUES (?, ?, ?)",
@@ -184,11 +205,15 @@ class StateStore:
                 )
             self._commit()
 
+        self._with_db(work)
+
     def load_blob(self, name: str) -> Any:
         if not self.enabled:
             return self._memory.get(name)
-        with self._lock:
-            row = self._fetchone("SELECT body FROM app_blob WHERE name = ?", (name,))
+        def work():
+            return self._fetchone("SELECT body FROM app_blob WHERE name = ?", (name,))
+
+        row = self._with_db(work)
         if row is None:
             return None
         body = row["body"] if isinstance(row, sqlite3.Row) else row[0]
@@ -211,56 +236,60 @@ class StateStore:
         if not self.enabled:
             self._memory[f"orders:{bot}"] = list(orders)
             return
-        with self._lock:
-            for order in orders:
-                key = "|".join(
-                    [
+        def work() -> None:
+                for order in orders:
+                    key = "|".join(
+                        [
+                            bot,
+                            str(order.get("date") or ""),
+                            str(order.get("symbol") or ""),
+                            str(order.get("side") or ""),
+                        ]
+                    )
+                    values = (
+                        key,
                         bot,
-                        str(order.get("date") or ""),
                         str(order.get("symbol") or ""),
                         str(order.get("side") or ""),
-                    ]
-                )
-                values = (
-                    key,
-                    bot,
-                    str(order.get("symbol") or ""),
-                    str(order.get("side") or ""),
-                    float(order.get("usd") or 0),
-                    float(order.get("price") or 0),
-                    float(order.get("signal_price") or 0),
-                    str(order.get("mode") or "paper"),
-                    str(order.get("date") or ""),
-                )
-                if self.mode == "sqlite":
-                    self._exec(
-                        """
-                        INSERT OR IGNORE INTO paper_orders
-                        (order_key, bot, symbol, side, usd, price, signal_price, mode, decision_date)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        values,
+                        float(order.get("usd") or 0),
+                        float(order.get("price") or 0),
+                        float(order.get("signal_price") or 0),
+                        str(order.get("mode") or "paper"),
+                        str(order.get("date") or ""),
                     )
-                else:
-                    self._exec(
-                        """
-                        INSERT INTO paper_orders
-                        (order_key, bot, symbol, side, usd, price, signal_price, mode, decision_date)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (order_key) DO NOTHING
-                        """,
-                        values,
-                    )
-            self._commit()
+                    if self.mode == "sqlite":
+                        self._exec(
+                            """
+                            INSERT OR IGNORE INTO paper_orders
+                            (order_key, bot, symbol, side, usd, price, signal_price, mode, decision_date)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            values,
+                        )
+                    else:
+                        self._exec(
+                            """
+                            INSERT INTO paper_orders
+                            (order_key, bot, symbol, side, usd, price, signal_price, mode, decision_date)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (order_key) DO NOTHING
+                            """,
+                            values,
+                        )
+                self._commit()
+
+        self._with_db(work)
 
     def load_orders(self, bot: str) -> list[dict[str, Any]]:
         if not self.enabled:
             return list(self._memory.get(f"orders:{bot}") or [])
-        with self._lock:
-            rows = self._fetchall(
+        def work():
+            return self._fetchall(
                 "SELECT symbol, side, usd, price, signal_price, mode, decision_date FROM paper_orders WHERE bot = ? ORDER BY decision_date, symbol",
                 (bot,),
             )
+
+        rows = self._with_db(work)
         orders = []
         for row in rows:
             item = dict(row) if isinstance(row, sqlite3.Row) else {
@@ -292,48 +321,52 @@ class StateStore:
         if not self.enabled:
             self._memory[f"positions:{bot}"] = list(positions)
             return
-        with self._lock:
-            self._exec("DELETE FROM open_positions WHERE bot = ?", (bot,))
-            for index, position in enumerate(positions):
-                key = f"{bot}|{position.get('symbol') or index}|{position.get('side') or 'long'}"
-                values = (
-                    key,
-                    bot,
-                    str(position.get("symbol") or ""),
-                    str(position.get("side") or "long"),
-                    float(position.get("amount") or 0),
-                    None if position.get("entry_price") is None else float(position["entry_price"]),
-                    json.dumps(position),
-                )
-                if self.mode == "sqlite":
-                    self._exec(
-                        """
-                        INSERT OR REPLACE INTO open_positions
-                        (position_key, bot, symbol, side, amount, entry_price, payload)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        values,
+        def work() -> None:
+                self._exec("DELETE FROM open_positions WHERE bot = ?", (bot,))
+                for index, position in enumerate(positions):
+                    key = f"{bot}|{position.get('symbol') or index}|{position.get('side') or 'long'}"
+                    values = (
+                        key,
+                        bot,
+                        str(position.get("symbol") or ""),
+                        str(position.get("side") or "long"),
+                        float(position.get("amount") or 0),
+                        None if position.get("entry_price") is None else float(position["entry_price"]),
+                        json.dumps(position),
                     )
-                else:
-                    self._exec(
-                        """
-                        INSERT INTO open_positions
-                        (position_key, bot, symbol, side, amount, entry_price, payload)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (position_key) DO UPDATE SET
-                          amount = EXCLUDED.amount,
-                          entry_price = EXCLUDED.entry_price,
-                          payload = EXCLUDED.payload
-                        """,
-                        values,
-                    )
-            self._commit()
+                    if self.mode == "sqlite":
+                        self._exec(
+                            """
+                            INSERT OR REPLACE INTO open_positions
+                            (position_key, bot, symbol, side, amount, entry_price, payload)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            values,
+                        )
+                    else:
+                        self._exec(
+                            """
+                            INSERT INTO open_positions
+                            (position_key, bot, symbol, side, amount, entry_price, payload)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (position_key) DO UPDATE SET
+                              amount = EXCLUDED.amount,
+                              entry_price = EXCLUDED.entry_price,
+                              payload = EXCLUDED.payload
+                            """,
+                            values,
+                        )
+                self._commit()
+
+        self._with_db(work)
 
     def load_positions(self, bot: str) -> list[dict[str, Any]]:
         if not self.enabled:
             return list(self._memory.get(f"positions:{bot}") or [])
-        with self._lock:
-            rows = self._fetchall("SELECT payload FROM open_positions WHERE bot = ? ORDER BY symbol", (bot,))
+        def work():
+            return self._fetchall("SELECT payload FROM open_positions WHERE bot = ? ORDER BY symbol", (bot,))
+
+        rows = self._with_db(work)
         loaded = []
         for row in rows:
             payload = row["payload"] if isinstance(row, sqlite3.Row) else row[0]
@@ -348,27 +381,31 @@ class StateStore:
             if len(rows) > 500:
                 del rows[:-500]
             return
-        with self._lock:
-            if self.mode == "sqlite":
-                self._exec(
-                    "INSERT INTO equity_history (scope, equity, recorded_at) VALUES (?, ?, ?)",
-                    (scope, float(equity), stamp),
-                )
-            else:
-                self._exec(
-                    "INSERT INTO equity_history (scope, equity, recorded_at) VALUES (%s, %s, %s)",
-                    (scope, float(equity), stamp),
-                )
-            self._commit()
+        def work() -> None:
+                if self.mode == "sqlite":
+                    self._exec(
+                        "INSERT INTO equity_history (scope, equity, recorded_at) VALUES (?, ?, ?)",
+                        (scope, float(equity), stamp),
+                    )
+                else:
+                    self._exec(
+                        "INSERT INTO equity_history (scope, equity, recorded_at) VALUES (%s, %s, %s)",
+                        (scope, float(equity), stamp),
+                    )
+                self._commit()
+
+        self._with_db(work)
 
     def equity_history(self, scope: str) -> list[dict[str, Any]]:
         if not self.enabled:
             return [row for row in self._memory.get("equity", []) if row["scope"] == scope]
-        with self._lock:
-            rows = self._fetchall(
+        def work():
+            return self._fetchall(
                 "SELECT scope, equity, recorded_at FROM equity_history WHERE scope = ? ORDER BY recorded_at DESC, id DESC LIMIT 500",
                 (scope,),
             )
+
+        rows = self._with_db(work)
         history = []
         for row in rows:
             if isinstance(row, sqlite3.Row):
@@ -382,11 +419,13 @@ class StateStore:
         """Every stored equity point. The 500-row read is only for one bot's chart."""
         if not self.enabled:
             return list(self._memory.get("equity", []))
-        with self._lock:
-            rows = self._fetchall(
+        def work():
+            return self._fetchall(
                 "SELECT scope, equity, recorded_at FROM equity_history ORDER BY recorded_at ASC, id ASC",
                 (),
             )
+
+        rows = self._with_db(work)
         found = []
         for row in rows:
             if isinstance(row, sqlite3.Row):
@@ -406,47 +445,49 @@ class StateStore:
                 if key and key not in saved:
                     saved[key] = dict(event)
             return
-        with self._lock:
-            for event in events:
-                values = (
-                    str(event.get("event_key") or ""),
-                    str(event.get("recorded_at") or _now()),
-                    str(event.get("bot") or ""),
-                    str(event.get("symbol") or ""),
-                    str(event.get("side") or ""),
-                    str(event.get("action") or ""),
-                    float(event.get("amount") or 0),
-                    float(event.get("price") or 0),
-                    float(event.get("notional_usd") or 0),
-                    None if event.get("realized_pnl") is None else float(event["realized_pnl"]),
-                    str(event.get("reason") or ""),
-                    1 if event.get("backfilled") else 0,
-                    str(event.get("pnl_basis") or ""),
-                    None if event.get("best_price") in (None, "") else float(event["best_price"]),
-                    None if event.get("floor_price") in (None, "") else float(event["floor_price"]),
-                )
-                if self.mode == "sqlite":
-                    self._exec(
-                        """
-                        INSERT OR IGNORE INTO trade_events
-                        (event_key, recorded_at, bot, symbol, side, action, amount, price,
-                         notional_usd, realized_pnl, reason, backfilled, pnl_basis, best_price, floor_price)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        values,
+        def work() -> None:
+                for event in events:
+                    values = (
+                        str(event.get("event_key") or ""),
+                        str(event.get("recorded_at") or _now()),
+                        str(event.get("bot") or ""),
+                        str(event.get("symbol") or ""),
+                        str(event.get("side") or ""),
+                        str(event.get("action") or ""),
+                        float(event.get("amount") or 0),
+                        float(event.get("price") or 0),
+                        float(event.get("notional_usd") or 0),
+                        None if event.get("realized_pnl") is None else float(event["realized_pnl"]),
+                        str(event.get("reason") or ""),
+                        1 if event.get("backfilled") else 0,
+                        str(event.get("pnl_basis") or ""),
+                        None if event.get("best_price") in (None, "") else float(event["best_price"]),
+                        None if event.get("floor_price") in (None, "") else float(event["floor_price"]),
                     )
-                else:
-                    self._exec(
-                        """
-                        INSERT INTO trade_events
-                        (event_key, recorded_at, bot, symbol, side, action, amount, price,
-                         notional_usd, realized_pnl, reason, backfilled, pnl_basis, best_price, floor_price)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (event_key) DO NOTHING
-                        """,
-                        values,
-                    )
-            self._commit()
+                    if self.mode == "sqlite":
+                        self._exec(
+                            """
+                            INSERT OR IGNORE INTO trade_events
+                            (event_key, recorded_at, bot, symbol, side, action, amount, price,
+                             notional_usd, realized_pnl, reason, backfilled, pnl_basis, best_price, floor_price)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            values,
+                        )
+                    else:
+                        self._exec(
+                            """
+                            INSERT INTO trade_events
+                            (event_key, recorded_at, bot, symbol, side, action, amount, price,
+                             notional_usd, realized_pnl, reason, backfilled, pnl_basis, best_price, floor_price)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (event_key) DO NOTHING
+                            """,
+                            values,
+                        )
+                self._commit()
+
+        self._with_db(work)
 
     def trade_events(self, limit: int | None = None) -> list[dict[str, Any]]:
         """Newest first. limit=None is the whole log."""
@@ -464,8 +505,10 @@ class StateStore:
             if limit is not None:
                 sql += " LIMIT ?"
                 params = (int(limit),)
-            with self._lock:
-                fetched = self._fetchall(sql, params)
+            def work():
+                return self._fetchall(sql, params)
+
+            fetched = self._with_db(work)
             rows = []
             for row in fetched:
                 item = dict(row) if isinstance(row, sqlite3.Row) else {
@@ -535,7 +578,7 @@ class StateStore:
             _optional_float(event.get("floor_price")),
             key,
         )
-        with self._lock:
+        def work() -> None:
             self._exec(
                 """
                 UPDATE trade_events
@@ -546,6 +589,8 @@ class StateStore:
                 values,
             )
             self._commit()
+
+        self._with_db(work)
 
     def _add_trade_columns(self) -> None:
         """Old databases predate the entry-basis columns. Adding them is safe to repeat."""
@@ -568,6 +613,92 @@ class StateStore:
                 continue
             self._exec(f"ALTER TABLE trade_events ADD COLUMN {name} {kind}")
         self._commit()
+
+    def ping(self) -> bool:
+        """True when the database answers. A dropped connection is reopened first."""
+        if not self.enabled or self.mode != "postgres":
+            return True
+
+        def work() -> bool:
+            self._fetchone("SELECT 1", ())
+            return True
+
+        try:
+            return bool(self._with_db(work))
+        except Exception:
+            return False
+
+    def _with_db(self, work):
+        """Run one database operation. A closed connection or an aborted transaction is retried once."""
+        with self._lock:
+            if self.mode == "postgres" and self._connection_dead():
+                self._reconnect_locked()
+            try:
+                return work()
+            except Exception as exc:
+                if self.mode != "postgres":
+                    raise
+                if _aborted_transaction(exc):
+                    self._rollback_locked()
+                    try:
+                        return work()
+                    except Exception as again:
+                        if not self._needs_reconnect(again):
+                            raise
+                        self._reconnect_locked()
+                        return work()
+                if not self._needs_reconnect(exc):
+                    raise
+                self._reconnect_locked()
+                return work()
+
+    def _connection_dead(self) -> bool:
+        conn = self._conn
+        if conn is None:
+            return True
+        return bool(getattr(conn, "closed", False))
+
+    def _needs_reconnect(self, exc: BaseException) -> bool:
+        if self._connection_dead():
+            return True
+        text = str(exc).lower()
+        needles = (
+            "connection is closed",
+            "connection already closed",
+            "server closed the connection",
+            "connection reset",
+            "connection timed out",
+            "terminating connection",
+            "could not connect",
+            "connection refused",
+            "ssl connection has been closed",
+        )
+        if any(needle in text for needle in needles):
+            return True
+        return type(exc).__name__ in {"OperationalError", "InterfaceError"}
+
+    def _rollback_locked(self) -> None:
+        conn = self._conn
+        if conn is None or getattr(conn, "closed", False):
+            self._reconnect_locked()
+            return
+        try:
+            conn.rollback()
+        except Exception:
+            self._reconnect_locked()
+
+    def _reconnect_locked(self) -> None:
+        """Open a new connection. The URL is not logged."""
+        if self.mode != "postgres" or self._connect is None:
+            raise RuntimeError("database connection is closed")
+        old = self._conn
+        self._conn = None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        self._conn = self._connect()
 
     def _exec(self, sql: str, params: tuple = ()) -> None:
         self._conn.execute(self._translate(sql), params)
