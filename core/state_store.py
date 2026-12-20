@@ -41,15 +41,18 @@ class StateStore:
         connect: Any | None = None,
     ) -> None:
         self.mode = mode
-        self.enabled = connection is not None
+        # A Postgres store stays enabled even if the first connect failed, so the
+        # next read can reopen it instead of the process falling back to memory.
+        self.enabled = connection is not None or mode == "postgres"
         self._conn = connection
         self._database_url = database_url
         self._connect = connect
+        self._schema_ready = False
         self._lock = threading.Lock()
         self._memory: dict[str, Any] = {}
         self._heartbeat: str | None = None
         self._risk = None
-        if self.enabled:
+        if connection is not None:
             self.ensure_schema()
 
     @classmethod
@@ -77,12 +80,20 @@ class StateStore:
             import psycopg
 
             normalized = url.replace("postgres://", "postgresql://", 1)
-            conn = psycopg.connect(normalized)
+
+            def connect():
+                return psycopg.connect(normalized)
+
+            try:
+                conn = connect()
+            except Exception:
+                # Stay on Postgres. The next read retries the connection.
+                conn = None
             return cls(
                 "postgres",
                 conn,
                 database_url=normalized,
-                connect=lambda: psycopg.connect(normalized),
+                connect=connect,
             )
         raise ValueError("DATABASE_URL must start with postgresql:// or sqlite:///")
 
@@ -162,10 +173,8 @@ class StateStore:
             )
             """
         def work() -> None:
-            for statement in statements:
-                self._exec(statement)
-            self._commit()
-            self._add_trade_columns()
+            if not self._schema_ready:
+                self._ensure_schema_locked()
 
         self._with_db(work)
 
@@ -631,8 +640,7 @@ class StateStore:
     def _with_db(self, work):
         """Run one database operation. A closed connection or an aborted transaction is retried once."""
         with self._lock:
-            if self.mode == "postgres" and self._connection_dead():
-                self._reconnect_locked()
+            self._ready_locked()
             try:
                 return work()
             except Exception as exc:
@@ -646,11 +654,21 @@ class StateStore:
                         if not self._needs_reconnect(again):
                             raise
                         self._reconnect_locked()
+                        self._ready_locked()
                         return work()
                 if not self._needs_reconnect(exc):
                     raise
                 self._reconnect_locked()
+                self._ready_locked()
                 return work()
+
+    def _ready_locked(self) -> None:
+        if self.mode != "postgres":
+            return
+        if self._connection_dead():
+            self._reconnect_locked()
+        if not self._schema_ready:
+            self._ensure_schema_locked()
 
     def _connection_dead(self) -> bool:
         conn = self._conn
@@ -699,6 +717,87 @@ class StateStore:
             except Exception:
                 pass
         self._conn = self._connect()
+        self._schema_ready = False
+
+    def _ensure_schema_locked(self) -> None:
+        """Create tables on the open connection. The caller already holds the lock."""
+        self.ensure_schema_statements()
+        self._schema_ready = True
+
+    def ensure_schema_statements(self) -> None:
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS app_blob (
+                name TEXT PRIMARY KEY,
+                body TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS paper_orders (
+                order_key TEXT PRIMARY KEY,
+                bot TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                usd REAL NOT NULL,
+                price REAL NOT NULL,
+                signal_price REAL NOT NULL,
+                mode TEXT NOT NULL,
+                decision_date TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS open_positions (
+                position_key TEXT PRIMARY KEY,
+                bot TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                amount REAL NOT NULL,
+                entry_price REAL,
+                payload TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS equity_history (
+                id INTEGER PRIMARY KEY,
+                scope TEXT NOT NULL,
+                equity REAL NOT NULL,
+                recorded_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS trade_events (
+                event_key TEXT PRIMARY KEY,
+                recorded_at TEXT NOT NULL,
+                bot TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                action TEXT NOT NULL,
+                amount REAL NOT NULL,
+                price REAL NOT NULL,
+                notional_usd REAL NOT NULL,
+                realized_pnl REAL,
+                reason TEXT,
+                backfilled INTEGER NOT NULL,
+                pnl_basis TEXT,
+                best_price REAL,
+                floor_price REAL
+            )
+            """,
+        ]
+        if self.mode == "postgres":
+            statements[3] = """
+            CREATE TABLE IF NOT EXISTS equity_history (
+                id BIGSERIAL PRIMARY KEY,
+                scope TEXT NOT NULL,
+                equity DOUBLE PRECISION NOT NULL,
+                recorded_at TEXT NOT NULL
+            )
+            """
+        for statement in statements:
+            self._exec(statement)
+        self._commit()
+        self._add_trade_columns()
 
     def _exec(self, sql: str, params: tuple = ()) -> None:
         self._conn.execute(self._translate(sql), params)

@@ -119,6 +119,27 @@ def test_a_database_that_cannot_reconnect_fails_the_ping():
         raise AssertionError("a dead database should not look like an empty read")
 
 
+def test_a_failed_startup_connect_retries_on_the_next_read():
+    shared = {"stock_benchmark": json.dumps({"buys": [{"symbol": "NVDA"}], "started_at": "kept"})}
+    holder = {"fail": True}
+
+    def connect():
+        if holder["fail"]:
+            raise RuntimeError("could not connect")
+        conn = FakePostgres(shared)
+        holder["conn"] = conn
+        holder["opens"] = holder.get("opens", 0) + 1
+        return conn
+
+    store = StateStore("postgres", None, database_url="postgresql://example", connect=connect)
+    assert store.mode == "postgres"
+    assert store.ping() is False
+    holder["fail"] = False
+    loaded = store.load_blob("stock_benchmark")
+    assert loaded == {"buys": [{"symbol": "NVDA"}], "started_at": "kept"}
+    assert store.ping() is True
+
+
 def test_health_stays_fast_and_reports_a_database_that_stays_down():
     calls = {"status": 0, "db": 0}
 

@@ -1507,12 +1507,18 @@ class Orchestrator:
         logger.info("meme_sniper_started", mode="paper")
 
     def _open_store(self) -> StateStore:
+        import os
+
+        url = (os.getenv("DATABASE_URL") or "").strip()
         try:
             store = StateStore.from_env()
             logger.info("state_store_ready", mode=store.mode)
             return store
         except Exception as exc:
             logger.exception("state_store_failed", error=str(exc))
+            # A configured Postgres database must not be replaced by empty memory.
+            if url.startswith("postgres://") or url.startswith("postgresql://"):
+                raise
             return StateStore.local()
 
     def touch_heartbeat(self) -> None:
