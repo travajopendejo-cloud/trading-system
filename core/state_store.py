@@ -8,14 +8,66 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _postgres_connect_kwargs() -> dict[str, int]:
+    return {
+        "connect_timeout": 10,
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 5,
+    }
+
+
+def _ipv4_addresses(host: str, port: int) -> list[str]:
+    """IPv4 addresses only. Render containers cannot open the IPv6 route."""
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except socket.gaierror:
+        return []
+    found: list[str] = []
+    for info in infos:
+        address = info[4][0]
+        if address and address not in found:
+            found.append(address)
+    return found
+
+
+def connect_postgres(normalized: str, connect=None):
+    """Connect with an IPv4 hostaddr when DNS has one. The hostname stays for TLS."""
+    import psycopg
+
+    connector = connect or psycopg.connect
+    kwargs = _postgres_connect_kwargs()
+    parsed = urlparse(normalized)
+    query = parse_qs(parsed.query)
+    if "hostaddr" in query:
+        return connector(normalized, **kwargs)
+    host = parsed.hostname
+    port = parsed.port or 5432
+    addresses = _ipv4_addresses(host, port) if host else []
+    if not addresses:
+        return connector(normalized, **kwargs)
+    last_error: Exception | None = None
+    for address in addresses:
+        try:
+            return connector(normalized, hostaddr=address, **kwargs)
+        except Exception as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    return connector(normalized, **kwargs)
 
 
 def _aborted_transaction(exc: BaseException) -> bool:
@@ -77,12 +129,10 @@ class StateStore:
                 path = ":memory:"
             return cls.sqlite(path)
         if url.startswith("postgres://") or url.startswith("postgresql://"):
-            import psycopg
-
             normalized = url.replace("postgres://", "postgresql://", 1)
 
             def connect():
-                return psycopg.connect(normalized)
+                return connect_postgres(normalized)
 
             try:
                 conn = connect()
