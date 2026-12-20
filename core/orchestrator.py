@@ -267,6 +267,7 @@ class Orchestrator:
             get_research=self.get_research,
             touch_heartbeat=self.touch_heartbeat,
             nudge_loop=self.nudge_trading_loop,
+            database_ok=self.database_ok,
         )
         # Load the desk before the dashboard can persist a fresh book over it.
         self.hyperliquid.load()
@@ -1517,6 +1518,13 @@ class Orchestrator:
     def touch_heartbeat(self) -> None:
         """Record that the web process answered. This does not place a trade."""
         self.store.touch_heartbeat()
+
+    def database_ok(self) -> bool:
+        """Cheap check used by /health. A dropped connection is reopened here."""
+        store = self.store
+        if store is None or not hasattr(store, "ping"):
+            return True
+        return bool(store.ping())
 
     def _sync_control_bot(self, bot_name: str, action: str) -> dict[str, Any]:
         """Called from the dashboard HTTP thread – schedule coroutine on the main loop."""

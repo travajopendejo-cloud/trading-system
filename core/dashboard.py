@@ -867,6 +867,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
             # A monitor should not build the status page. One tiny JSON body, no trade log.
             # HEAD and GET both wake a dead or stale paper loop. The loop itself writes
             # the heartbeat each pass. GET still records one too, so an old monitor keeps working.
+            # A cheap SELECT 1 reopens a dropped connection. If the database stays down,
+            # answer 503 so a monitor does not treat the outage as healthy.
+            check = getattr(type(self), "database_ok", None)
+            if check is not None:
+                try:
+                    healthy = bool(check())
+                except Exception:
+                    healthy = False
+                if not healthy:
+                    self._send(b'{"ok":false,"paper":true}', "application/json", 503, cache="no-store", compress=False)
+                    return
             nudge = getattr(type(self), "nudge_loop", None)
             if nudge is not None:
                 try:
@@ -921,6 +932,7 @@ class DashboardServer:
         get_research: Callable[[], dict[str, Any]] | None = None,
         touch_heartbeat: Callable[[], None] | None = None,
         nudge_loop: Callable[[], None] | None = None,
+        database_ok: Callable[[], bool] | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -934,6 +946,7 @@ class DashboardServer:
         self._get_research = get_research or (lambda: {"ran": False, "rows": []})
         self._touch_heartbeat = touch_heartbeat
         self._nudge_loop = nudge_loop
+        self._database_ok = database_ok
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -949,6 +962,7 @@ class DashboardServer:
         handler.get_research = self._get_research  # type: ignore
         handler.touch_heartbeat = self._touch_heartbeat  # type: ignore
         handler.nudge_loop = self._nudge_loop  # type: ignore
+        handler.database_ok = self._database_ok  # type: ignore
 
         self._server = HTTPServer((self.host, self.port), handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
