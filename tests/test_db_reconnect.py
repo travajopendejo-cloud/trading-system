@@ -7,8 +7,10 @@ import time
 import urllib.error
 import urllib.request
 
+import socket
+
 from core.dashboard import DashboardServer
-from core.state_store import StateStore
+from core.state_store import StateStore, connect_postgres
 
 
 class _Cursor:
@@ -73,6 +75,96 @@ def _store(shared, holder):
     conn = connect()
     store = StateStore("postgres", conn, database_url="postgresql://example", connect=connect)
     return store
+
+
+_FAKE_URL = "postgresql://paper@db.example:5432/trading"
+
+
+def test_postgres_connect_uses_the_resolved_ipv4_hostaddr(monkeypatch):
+    seen = []
+
+    def fake_addrinfo(host, port, family, socktype):
+        assert host == "db.example"
+        assert port == 5432
+        assert family == socket.AF_INET
+        assert socktype == socket.SOCK_STREAM
+        return [(family, socktype, 6, "", ("203.0.113.10", port))]
+
+    def fake_connect(url, **kwargs):
+        seen.append((url, kwargs))
+        return "connected"
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_addrinfo)
+    assert connect_postgres(_FAKE_URL, connect=fake_connect) == "connected"
+    assert seen == [
+        (
+            _FAKE_URL,
+            {
+                "hostaddr": "203.0.113.10",
+                "connect_timeout": 10,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 5,
+            },
+        )
+    ]
+
+
+def test_postgres_connect_tries_the_next_ipv4_address(monkeypatch):
+    seen = []
+
+    def fake_addrinfo(host, port, family, socktype):
+        return [
+            (family, socktype, 6, "", ("203.0.113.10", port)),
+            (family, socktype, 6, "", ("203.0.113.10", port)),
+            (family, socktype, 6, "", ("203.0.113.11", port)),
+        ]
+
+    def fake_connect(url, **kwargs):
+        seen.append(kwargs.get("hostaddr"))
+        if kwargs.get("hostaddr") == "203.0.113.10":
+            raise RuntimeError("Network is unreachable")
+        return "connected"
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_addrinfo)
+    assert connect_postgres(_FAKE_URL, connect=fake_connect) == "connected"
+    assert seen == ["203.0.113.10", "203.0.113.11"]
+
+
+def test_postgres_connect_falls_back_when_ipv4_lookup_fails(monkeypatch):
+    seen = []
+
+    def fake_addrinfo(host, port, family, socktype):
+        raise socket.gaierror("no address")
+
+    def fake_connect(url, **kwargs):
+        seen.append((url, kwargs))
+        return "connected"
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_addrinfo)
+    assert connect_postgres(_FAKE_URL, connect=fake_connect) == "connected"
+    assert len(seen) == 1
+    assert seen[0][0] == _FAKE_URL
+    assert "hostaddr" not in seen[0][1]
+    assert seen[0][1]["connect_timeout"] == 10
+
+
+def test_postgres_connect_keeps_an_explicit_hostaddr(monkeypatch):
+    seen = []
+
+    def fake_addrinfo(*_args, **_kwargs):
+        raise AssertionError("an explicit hostaddr must not be replaced")
+
+    def fake_connect(url, **kwargs):
+        seen.append((url, kwargs))
+        return "connected"
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_addrinfo)
+    url = _FAKE_URL + "?hostaddr=203.0.113.20"
+    assert connect_postgres(url, connect=fake_connect) == "connected"
+    assert seen[0][0] == url
+    assert "hostaddr" not in seen[0][1]
 
 
 def test_a_closed_connection_is_reopened_and_the_read_is_retried():
