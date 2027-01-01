@@ -246,6 +246,7 @@ class HyperliquidDesk:
         self.closed: list[dict] = []
         self.research_paused = False
         self.risk_paused = False
+        self.owner_paused = False
         self.probation = False
         self.brake_baseline: float | None = None
         self.brake_baseline_set_at: str | None = None
@@ -278,7 +279,7 @@ class HyperliquidDesk:
 
     @property
     def mode(self) -> str:
-        if self.risk_paused or self.research_paused:
+        if self.owner_paused or self.risk_paused or self.research_paused:
             return "paused"
         if self.probation:
             return "probation"
@@ -334,7 +335,9 @@ class HyperliquidDesk:
         self._apply_funding(quotes, now)
         self._exit_risk(quotes, now)
         self._sync_guard(quotes, now)
-        if self.risk_paused or self.research_paused or (self.guard is not None and self.guard.exposure_scale("hyperliquid") == 0):
+        if self.owner_paused:
+            self._flatten(quotes, now, "pause")
+        elif self.risk_paused or self.research_paused or (self.guard is not None and self.guard.exposure_scale("hyperliquid") == 0):
             self._flatten(quotes, now, "paused")
         elif scale > 0 and candles:
             self._open_signals(quotes, candles, scale, now)
@@ -455,7 +458,7 @@ class HyperliquidDesk:
         self._sync_guard(marks)
         long_pnl, short_pnl = self.side_pnl(marks)
         equity = self.mark_equity(marks)
-        paused = self.risk_paused or self.research_paused
+        paused = self.owner_paused or self.risk_paused or self.research_paused
         if self.guard is not None and "hyperliquid" in self.guard.paused_bots:
             paused = True
         now = datetime.now(timezone.utc)
@@ -680,7 +683,7 @@ class HyperliquidDesk:
             self.brake_baseline = round(float(equity), 2)
             self.brake_baseline_set_at = moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             self.risk_paused = False
-            if self.guard is not None:
+            if self.guard is not None and not self.owner_paused:
                 self.guard.paused_bots.discard("hyperliquid")
             self._pin_guard(equity)
             self._persist()
@@ -696,7 +699,7 @@ class HyperliquidDesk:
             return
         self.guard.bot_equity["hyperliquid"] = float(equity)
         self.guard.bot_peak["hyperliquid"] = float(self.brake_baseline)
-        if self.risk_paused:
+        if self.risk_paused or self.owner_paused:
             self.guard.paused_bots.add("hyperliquid")
 
     def _log(self, coin: str, position: dict, action: str, price: float, pnl: float | None, now: datetime, reason: str = "") -> None:
@@ -744,6 +747,7 @@ class HyperliquidDesk:
                 "params": self.params,
                 "research_paused": self.research_paused,
                 "risk_paused": self.risk_paused,
+                "owner_paused": self.owner_paused,
                 "probation": self.probation,
                 "brake_baseline": self.brake_baseline,
                 "brake_baseline_set_at": self.brake_baseline_set_at,
@@ -770,6 +774,7 @@ class HyperliquidDesk:
         self.short_realized = float(saved.get("short_realized", 0))
         self.research_paused = bool(saved.get("research_paused", False))
         self.risk_paused = bool(saved.get("risk_paused", False))
+        self.owner_paused = bool(saved.get("owner_paused", False))
         self.probation = bool(saved.get("probation", False))
         if saved.get("brake_baseline") is not None:
             self.brake_baseline = float(saved["brake_baseline"])
@@ -797,8 +802,49 @@ class HyperliquidDesk:
                 "funded_at": datetime.fromisoformat(row.get("funded_at") or row["opened_at"]),
             }
         self._apply_saved_research()
+        self._restore_owner_pause()
         self.apply_top_ups()
         self._persist()
+
+    def apply_owner_pause_decision(self) -> None:
+        """Keep the owner's pause. Research and a restart cannot lift it.
+
+        The first deploy records the decision. Later loads restore it from the
+        desk book. Only a later owner decision that writes paused=false can
+        clear it.
+        """
+        store = self.store_getter() if self.store_getter else None
+        if store is None:
+            return
+        saved = store.load_blob("hyperliquid_owner_pause")
+        if isinstance(saved, dict) and saved.get("paused") is False:
+            self.owner_paused = False
+            return
+        if not isinstance(saved, dict) or not saved.get("paused"):
+            store.save_blob(
+                "hyperliquid_owner_pause",
+                {
+                    "paused": True,
+                    "reason": "pause",
+                    "note": "Owner pause. Close the open paper positions and do not open new ones until the owner unpauses.",
+                },
+            )
+        self.owner_paused = True
+        if self.guard is not None:
+            self.guard.paused_bots.add("hyperliquid")
+        self._persist()
+
+    def _restore_owner_pause(self) -> None:
+        """A recorded owner pause stays on across restarts. Research cannot clear it."""
+        store = self.store_getter() if self.store_getter else None
+        if store is None:
+            return
+        saved = store.load_blob("hyperliquid_owner_pause")
+        if not isinstance(saved, dict) or "paused" not in saved:
+            return
+        self.owner_paused = bool(saved.get("paused"))
+        if self.owner_paused and self.guard is not None:
+            self.guard.paused_bots.add("hyperliquid")
 
     def _apply_saved_research(self) -> None:
         """A book paused only for a small sample goes back to probation on startup."""

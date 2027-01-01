@@ -272,6 +272,7 @@ class Orchestrator:
         # Load the desk before the dashboard can persist a fresh book over it.
         self.hyperliquid.load()
         self._restore_marks()
+        self.hyperliquid.apply_owner_pause_decision()
         self.hyperliquid.apply_top_ups()
         self.dashboard.start()
 
