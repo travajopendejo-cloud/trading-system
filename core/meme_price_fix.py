@@ -368,7 +368,8 @@ def _entry_from_book(risk: dict | None, event: dict) -> float | None:
 def migrate_meme_prices(store, quote_at: QuoteAt | None = None, cost_rate: float = 0.02) -> int:
     """Rewrite meme exits whose price jumped more than 20x, then fix sniper cash.
 
-    Running it again changes nothing. A missing candle uses the last sane mark.
+    Running it again changes nothing: later sniper cash and daily P&L stay put.
+    A missing candle uses the last sane mark.
     The sell still pays cost_rate, which is the scanner's fee plus slippage.
     """
     if quote_at is None:
@@ -519,20 +520,28 @@ def migrate_meme_prices(store, quote_at: QuoteAt | None = None, cost_rate: float
             updated += 1
 
     if corrections and isinstance(saved, dict) and isinstance(risk, dict) and "capital_before" in blob:
-        pnl_delta = 0.0
-        daily_delta = 0.0
-        reset_day = str(blob.get("daily_reset") or "")[:10]
-        for row in corrections:
-            fix = row["corrected"]
-            try:
-                delta = float(fix["realized_pnl"]) - float(row.get("original_pnl") or 0)
-            except (TypeError, ValueError):
-                continue
-            pnl_delta += delta
-            if reset_day and str(row.get("recorded_at") or "")[:10] == reset_day:
-                daily_delta += delta
-        risk["capital"] = round(float(blob["capital_before"]) + pnl_delta, 2)
-        risk["daily_pnl"] = round(float(blob.get("daily_before") or 0) + daily_delta, 2)
+        # Apply the cash correction once. A later restart must not rewind
+        # capital or daily P&L to the post-correction snapshot.
+        if not blob.get("capital_applied"):
+            # Only the run that actually reprices fills may move cash.
+            # Later trades can still mark `changed` when they are recorded as skipped.
+            if updated > 0:
+                pnl_delta = 0.0
+                daily_delta = 0.0
+                reset_day = str(blob.get("daily_reset") or "")[:10]
+                for row in corrections:
+                    fix = row["corrected"]
+                    try:
+                        delta = float(fix["realized_pnl"]) - float(row.get("original_pnl") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    pnl_delta += delta
+                    if reset_day and str(row.get("recorded_at") or "")[:10] == reset_day:
+                        daily_delta += delta
+                risk["capital"] = round(float(blob["capital_before"]) + pnl_delta, 2)
+                risk["daily_pnl"] = round(float(blob.get("daily_before") or 0) + daily_delta, 2)
+            blob["capital_applied"] = True
+            changed = True
         _rewrite_closed_trades(risk, done)
         _calm_open_marks(risk)
         saved["risk"] = risk
@@ -601,3 +610,94 @@ def _calm_open_marks(risk: dict) -> None:
                 pos[field] = entry
         if not pos.get("last_mark"):
             pos["last_mark"] = entry
+
+
+def sniper_cash_from_history(events: list[dict], initial_capital: float) -> float:
+    """Paper cash after every logged meme buy and sell. Opens spend cash. Exits return it."""
+    cash = float(initial_capital)
+    ordered = sorted(
+        events or [],
+        key=lambda row: (str(row.get("recorded_at") or ""), str(row.get("event_key") or "")),
+    )
+    for event in ordered:
+        if event.get("bot") != "meme_sniper":
+            continue
+        try:
+            amount = float(event.get("amount") or 0)
+            price = float(event.get("price") or 0)
+        except (TypeError, ValueError):
+            continue
+        action = str(event.get("action") or "")
+        if action == "open":
+            cash -= amount * price
+        elif action in ("close", "reduce"):
+            cash += amount * price
+    return cash
+
+
+def sniper_daily_pnl_from_history(events: list[dict], day: str) -> float:
+    """Realized meme P&L booked on one UTC day."""
+    total = 0.0
+    stamp = str(day or "")[:10]
+    if not stamp:
+        return 0.0
+    for event in events or []:
+        if event.get("bot") != "meme_sniper":
+            continue
+        if event.get("action") not in ("close", "reduce"):
+            continue
+        if event.get("realized_pnl") is None:
+            continue
+        if str(event.get("recorded_at") or "")[:10] != stamp:
+            continue
+        total += float(event["realized_pnl"])
+    return total
+
+
+def reconcile_sniper_cash(store, initial_capital: float = 200.0, today: str | None = None) -> bool:
+    """Set sniper cash from the full trade history, once.
+
+    A restart used to restore the post-correction balance and drop later exits.
+    The trade log is the book of record, so cash is rebuilt from those fills.
+    """
+    if store is None:
+        return False
+    saved_basis = store.load_blob("meme_sniper_cash_basis")
+    if isinstance(saved_basis, dict) and int(saved_basis.get("version") or 0) >= 1:
+        return False
+    saved = store.load_blob("meme_sniper")
+    if not isinstance(saved, dict) or not isinstance(saved.get("risk"), dict):
+        return False
+    try:
+        events = store.trade_events()
+    except Exception:
+        return False
+    meme_events = [row for row in events if row.get("bot") == "meme_sniper"]
+    if not meme_events:
+        return False
+    if today is None:
+        today = datetime.now(timezone.utc).date().isoformat()
+    cash = round(sniper_cash_from_history(events, initial_capital), 2)
+    daily = round(sniper_daily_pnl_from_history(events, today), 2)
+    risk = dict(saved["risk"])
+    risk["capital"] = cash
+    risk["daily_pnl"] = daily
+    risk["daily_reset"] = str(today)[:10]
+    saved = dict(saved)
+    saved["risk"] = risk
+    store.save_blob("meme_sniper", saved)
+    store.save_blob(
+        "meme_sniper_cash_basis",
+        {
+            "version": 1,
+            "capital": cash,
+            "daily_pnl": daily,
+            "initial_capital": round(float(initial_capital), 2),
+            "day": str(today)[:10],
+            "note": (
+                "Sniper cash was rebuilt once from every logged meme buy and sell. "
+                "Later restarts keep the live book and do not rewind to the price-correction snapshot."
+            ),
+        },
+    )
+    return True
