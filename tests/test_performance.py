@@ -157,10 +157,11 @@ def test_dashboard_reads_real_allocation_and_closed_trades():
     assert trend["total_pnl"] == 25
     assert trend["win_rate_pct"] == 100.0
 
+    closed_at = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     orchestrator.store.append_trade_events([
         {
-            "event_key": "hyperliquid|BTC|close|2026-12-01T00:00:00Z|trend",
-            "recorded_at": "2026-12-01T00:00:00Z",
+            "event_key": "hyperliquid|BTC|close|" + closed_at.strftime("%Y-%m-%dT%H:%M:%SZ") + "|trend",
+            "recorded_at": closed_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "bot": "hyperliquid",
             "symbol": "BTC",
             "side": "short",
@@ -178,10 +179,10 @@ def test_dashboard_reads_real_allocation_and_closed_trades():
     assert desk["trade_count"] == 1
     assert desk["total_pnl"] == 40
     month = next(row for row in logged["calendar"]["rows"] if row["key"] == "hyperliquid")
-    assert month["months"][11] == 40
+    assert month["months"][closed_at.month - 1] == 40
     assert orchestrator.get_status()["calendar"]["rows"]
     status_month = next(row for row in orchestrator.get_status()["calendar"]["rows"] if row["key"] == "hyperliquid")
-    assert status_month["months"][11] == 40
+    assert status_month["months"][closed_at.month - 1] == 40
     assert page["risk_guard"]["state"] == "normal"
     assert "Performance" in DASHBOARD_HTML
     assert "Risk mode: Moderate" in DASHBOARD_HTML

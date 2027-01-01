@@ -816,6 +816,13 @@ class Orchestrator:
         if isinstance(saved, dict) and saved.get("day") and saved.get("open_equity") is not None:
             self._pnl_day = str(saved["day"])
             self._pnl_open = float(saved["open_equity"])
+            if saved.get("last_marked") is not None:
+                try:
+                    marked = float(saved["last_marked"])
+                except (TypeError, ValueError):
+                    marked = 0.0
+                if marked > 0:
+                    self._last_marked = marked
             return
         from datetime import datetime, timezone
 
@@ -833,6 +840,9 @@ class Orchestrator:
             "open_equity": round(float(self._pnl_open), 2),
             "trade_log_basis": True,
         }
+        last_marked = getattr(self, "_last_marked", None)
+        if last_marked is not None:
+            payload["last_marked"] = round(float(last_marked), 2)
         if payload == getattr(self, "_baseline_saved", None):
             return
         self._baseline_saved = payload
@@ -873,6 +883,10 @@ class Orchestrator:
             "open_equity": round(float(saved["open_equity"]) + delta, 2),
             "trade_log_basis": True,
         }
+        if saved.get("last_marked") is not None:
+            payload["last_marked"] = saved["last_marked"]
+        elif getattr(self, "_last_marked", None) is not None:
+            payload["last_marked"] = round(float(self._last_marked), 2)
         self._pnl_day = day
         self._pnl_open = float(payload["open_equity"])
         self._baseline_saved = payload
@@ -960,17 +974,104 @@ class Orchestrator:
             self._risk_saved_at = now
             self.store.save_blob("risk", self.risk.export_state())
 
+    def _previous_close_equity(self, today: str) -> float:
+        """Equity to measure today from: last mark, yesterday's close, then realized history."""
+        last = getattr(self, "_last_marked", None)
+        if last is not None:
+            try:
+                marked = float(last)
+            except (TypeError, ValueError):
+                marked = 0.0
+            if marked > 0:
+                return marked
+        saved = self.store.load_blob("daily_baseline") if self.store is not None else None
+        if isinstance(saved, dict) and saved.get("last_marked") is not None:
+            try:
+                marked = float(saved["last_marked"])
+            except (TypeError, ValueError):
+                marked = 0.0
+            if marked > 0:
+                return marked
+        prior_snapshot = None
+        try:
+            rows = self.store.equity_rows() if self.store is not None else []
+        except Exception:
+            rows = []
+        for row in rows:
+            if str(row.get("scope") or "") != "account":
+                continue
+            stamp = str(row.get("recorded_at") or "")
+            if not stamp or stamp[:10] >= today:
+                continue
+            try:
+                level = float(row.get("equity") or 0)
+            except (TypeError, ValueError):
+                continue
+            if level > 0:
+                prior_snapshot = level
+        if prior_snapshot is not None:
+            return prior_snapshot
+        realized = 0.0
+        found_prior = False
+        try:
+            events = self.store.trade_events() if self.store is not None else []
+        except Exception:
+            events = []
+        for event in events:
+            if event.get("action") not in ("close", "reduce"):
+                continue
+            if event.get("realized_pnl") is None:
+                continue
+            day = str(event.get("recorded_at") or "")[:10]
+            if day and day < today:
+                realized += float(event["realized_pnl"])
+                found_prior = True
+        if found_prior:
+            return float(self.initial_equity) + realized
+        saved_day = str((saved or {}).get("day") or "") if isinstance(saved, dict) else ""
+        if saved_day and saved_day < today and self.risk is not None:
+            try:
+                equity = float(self.risk.equity or 0)
+            except (TypeError, ValueError):
+                equity = 0.0
+            if equity > 0:
+                return equity
+        return float(self.initial_equity)
+
+    def _open_reset_to_initial(self, today: str) -> bool:
+        """True when today's stored open is the original $10,000 despite earlier trading."""
+        if getattr(self, "_pnl_open", None) is None:
+            return False
+        if abs(float(self._pnl_open) - float(self.initial_equity)) > 0.02:
+            return False
+        if today in KNOWN_DAY_OPEN:
+            return False
+        try:
+            events = self.store.trade_events() if self.store is not None else []
+        except Exception:
+            events = []
+        for event in events:
+            if event.get("action") not in ("close", "reduce"):
+                continue
+            if event.get("realized_pnl") is None:
+                continue
+            day = str(event.get("recorded_at") or "")[:10]
+            if day and day < today:
+                return True
+        return False
+
     def _daily_pnl(self, marked_equity: float) -> float:
         from datetime import datetime, timezone
 
         self._ensure_runtime_state()
         today = datetime.now(timezone.utc).date().isoformat()
-        if getattr(self, "_pnl_day", None) != today or getattr(self, "_pnl_open", None) is None:
-            previous = getattr(self, "_last_marked", None)
+        rolled = getattr(self, "_pnl_day", None) != today or getattr(self, "_pnl_open", None) is None
+        if rolled or self._open_reset_to_initial(today):
+            previous = self._previous_close_equity(today)
             self._pnl_day = today
-            self._pnl_open = float(self.initial_equity) if previous is None else float(previous)
-            self._save_baseline()
+            self._pnl_open = round(float(previous), 2)
         self._last_marked = float(marked_equity)
+        self._save_baseline()
         return float(marked_equity) - float(self._pnl_open)
 
     def _sniper_settings(self) -> tuple[bool, float]:
@@ -1120,6 +1221,10 @@ class Orchestrator:
             "open_equity": round(float(saved["open_equity"]) + extra, 2),
             "trade_log_basis": True,
         }
+        if saved.get("last_marked") is not None:
+            payload["last_marked"] = saved["last_marked"]
+        elif getattr(self, "_last_marked", None) is not None:
+            payload["last_marked"] = round(float(self._last_marked), 2)
         self._pnl_day = day
         self._pnl_open = float(payload["open_equity"])
         self._baseline_saved = payload
@@ -1181,13 +1286,18 @@ class Orchestrator:
         """Reprice meme exits that jumped more than 20x, then reload the sniper book."""
         if self.store is None:
             return
-        from core.meme_price_fix import migrate_meme_prices
+        from core.meme_price_fix import migrate_meme_prices, reconcile_sniper_cash
 
         try:
             migrate_meme_prices(self.store, cost_rate=self._meme_exit_cost())
         except Exception as exc:
             logger.warning("meme_price_migration_failed", error=str(exc))
             return
+        try:
+            initial = float(self._allocation_map().get("meme_sniper") or 200.0)
+            reconcile_sniper_cash(self.store, initial_capital=initial)
+        except Exception as exc:
+            logger.warning("sniper_cash_reconcile_failed", error=str(exc))
         service = getattr(self, "meme_sniper", None)
         if service is None:
             return
